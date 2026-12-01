@@ -10,6 +10,10 @@ tested CPUs (see [Results](#results)). The library is written in C++20, has no e
 The interface consists of `Model` (immutable weights loaded from a `.nam` file) and `Processor` (state and engine for one mono stream).
 `Processor::process` is real-time safe.
 
+### Reference plugin: NAM Evo
+
+[NAM Evo](https://github.com/MihirShrivastav/nam-turbo-plugin) is a guitar and bass amp/cabinet plugin (VST3 and Standalone) built on `namturbo` to exhibit its real-time features in a full DAW and standalone rig — including A2-Full / A2-Lite / Auto adaptive switching, live 2x/4x phase-interleaved oversampling, gapless background model swaps, exact `+0.0f` idle silence gating, and live CPU/deadline telemetry. Prebuilt Windows x64 downloads are available on the [NAM Evo Releases](https://github.com/MihirShrivastav/nam-turbo-plugin/releases/latest) page.
+
 ## Features
 
 - A2-Full (8 channels) and A2-Lite (3 channels), from plain or slimmable model files.
