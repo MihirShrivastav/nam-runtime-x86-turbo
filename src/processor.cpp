@@ -73,7 +73,8 @@ SwapTicket::operator bool() const noexcept
 
 struct Processor::Impl
 {
-  std::shared_ptr<const Model> model; // the model the processor was constructed with
+  std::shared_ptr<const Model> model; // the current model used by prepare()
+  std::atomic<const ModelInfo*> current_info{nullptr}; // active model metadata (audio-thread safe)
   // The engine that makes the sound; null before prepare(). After prepare() only the audio thread touches this pointer: it replaces it when a
   // swap is taken. Control threads must not read it (it is momentarily null during the replacement); they use `prepared`.
   std::unique_ptr<Slot> active;
@@ -220,6 +221,7 @@ struct Processor::Impl
   {
     Slot* old = active.release();
     active.reset(s);
+    current_info.store(&s->model->info(), std::memory_order_release);
     retire(old);
     variant.store(static_cast<int>(s->variant), std::memory_order_relaxed);
     completed.fetch_add(1, std::memory_order_relaxed);
@@ -403,6 +405,7 @@ Processor::Processor(std::shared_ptr<const Model> model)
   if (!model)
     throw Error(ErrorCode::InvalidArgument, "the model is null");
   impl_->model = std::move(model);
+  impl_->current_info.store(&impl_->model->info(), std::memory_order_release);
 }
 
 Processor::~Processor() = default;
@@ -492,7 +495,8 @@ void Processor::prepare(const ProcessorConfig& config)
   const int os_factor = oversampling_factor(config.oversampling);
   validate_adaptive(config.adaptive);
 
-  const Model::Impl& m = *impl_->model->impl_;
+  const std::shared_ptr<const Model>& target_model = impl_->control_model ? impl_->control_model : impl_->model;
+  const Model::Impl& m = *target_model->impl_;
   const double host_hz = std::round(config.sample_rate);
   if (std::fabs(config.sample_rate - host_hz) > 1e-3)
     throw Error(ErrorCode::Unsupported, "the sample rate must be a whole number of Hz");
@@ -500,7 +504,7 @@ void Processor::prepare(const ProcessorConfig& config)
   if (std::fabs(m.info.sample_rate - model_hz) > 1e-3)
     throw Error(ErrorCode::Unsupported, "the sample rate of the model is not a whole number of Hz");
 
-  const Variant variant = usable_variant(*impl_->model, config.variant);
+  const Variant variant = usable_variant(*target_model, config.variant);
 
   // Everything that can fail is done before the state of the processor changes: if prepare() throws, the processor is as it was.
   std::unique_ptr<RateConverter> converter;
@@ -513,7 +517,7 @@ void Processor::prepare(const ProcessorConfig& config)
     oversampler = std::make_unique<Oversampler>(os_factor, engine_block, config.resampler);
 
   auto slot = std::make_unique<Slot>();
-  slot->model = impl_->model;
+  slot->model = target_model;
   slot->variant = variant;
   slot->num_engines = os_factor;
   for (int i = 0; i < os_factor; ++i)
@@ -581,7 +585,9 @@ void Processor::prepare(const ProcessorConfig& config)
   p.adaptive = config.adaptive;
   p.ema_tau_ns.store(config.adaptive.smoothing_ms * 1e6, std::memory_order_relaxed);
   p.load_ema.store(0.0);
-  p.control_model = impl_->model;
+  p.model = target_model;
+  p.control_model = target_model;
+  p.current_info.store(&target_model->info(), std::memory_order_release);
   p.cost_ratio = cost_ratio;
   p.policy_downgraded = false;
   p.above_since.reset();
@@ -684,7 +690,8 @@ Variant Processor::variant() const noexcept
 
 const ModelInfo& Processor::model_info() const noexcept
 {
-  return impl_->model->info();
+  const ModelInfo* info = impl_->current_info.load(std::memory_order_acquire);
+  return info ? *info : impl_->model->info();
 }
 
 SwapTicket Processor::Impl::make_ticket(std::shared_ptr<const Model> target, Variant wanted)

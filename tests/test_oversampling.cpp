@@ -253,6 +253,59 @@ static void invalid_oversampling_rejected(const std::shared_ptr<const Model>& mo
   CHECK(caught);
 }
 
+static void swap_then_reprepare_preserves_model(const std::shared_ptr<const Model>& model_a, const std::string& data_dir)
+{
+  std::printf("swap_then_reprepare_preserves_model\n");
+  const std::string model_b_path = data_dir + "/test-amp-and-cab.nam";
+  if (!std::ifstream(model_b_path).good())
+  {
+    std::printf("  SKIP: %s not found\n", model_b_path.c_str());
+    return;
+  }
+  auto model_b = Model::load(model_b_path);
+  const std::vector<float> in = test_signal(8192, 48000.0);
+
+  // Start with model A at 1x, live-swap to model B, then re-prepare at 2x.
+  Processor p(model_a);
+  ProcessorConfig c;
+  c.sample_rate = 48000.0;
+  c.max_block = 128;
+  c.variant = Variant::Full;
+  c.oversampling = Oversampling::Off;
+  c.swap_fade_ms = 5.0;
+  p.prepare(c);
+
+  std::vector<float> warm(in.size());
+  for (size_t pos = 0; pos < 4096; pos += 128)
+  {
+    if (pos == 1024)
+    {
+      SwapTicket t = p.prepare_swap(model_b, Variant::Full);
+      CHECK(p.commit_swap(std::move(t)));
+    }
+    p.process(in.data() + pos, warm.data() + pos, 128);
+    p.service();
+  }
+  CHECK(p.swaps_completed() == 1);
+  CHECK(p.model_info().input_level_dbu == model_b->info().input_level_dbu);
+  CHECK(p.model_info().loudness_db == model_b->info().loudness_db);
+
+  // Now switch 1x -> 2x via prepare(): must stay on model B, NOT revert to model A!
+  c.oversampling = Oversampling::X2;
+  p.prepare(c);
+
+  Processor ref_b(model_b);
+  ref_b.prepare(c);
+
+  std::vector<float> out_p(in.size()), out_b(in.size());
+  p.process(in.data(), out_p.data(), int(in.size()));
+  ref_b.process(in.data(), out_b.data(), int(in.size()));
+
+  CHECK(bit_equal(out_p, out_b));
+  CHECK(p.model_info().input_level_dbu == model_b->info().input_level_dbu);
+  CHECK(p.model_info().loudness_db == model_b->info().loudness_db);
+}
+
 int main(int argc, char** argv)
 {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -273,6 +326,8 @@ int main(int argc, char** argv)
     aliasing_suppression_and_tone_preservation(model);
     swap_under_oversampling(model);
     invalid_oversampling_rejected(model);
+    if (argc >= 3)
+      swap_then_reprepare_preserves_model(model, argv[2]);
   }
   catch (const std::exception& e)
   {
