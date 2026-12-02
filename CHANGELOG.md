@@ -7,6 +7,14 @@ The version is defined in `include/namturbo/version.h`.
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-03
+
+### Fixed
+
+- `Processor::prepare` now preserves the most recently committed model from `commit_swap` instead of reverting to the initial model passed to the constructor when re-preparing (e.g., changing oversampling `1x <-> 2x <-> 4x`, switching `Full`/`Lite`/`Auto`, or changing host sample rate / block size).
+- `Processor::model_info` now returns the active model's metadata via an audio-thread-safe atomic pointer updated on `prepare` and swap adoption, so input calibration and loudness metadata stay in sync after live model swaps.
+- Added `swap_then_reprepare_preserves_model` regression test in `tests/test_oversampling.cpp`.
+
 ## [1.2.0] - 2026-11-25
 
 ### Added
