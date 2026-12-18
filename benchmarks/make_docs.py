@@ -45,7 +45,11 @@ def main() -> int:
     args = [str(p) for p in jsons] + ["--intro", str(RESULTS / "INTRO.md"), "--soak-intro", str(RESULTS / "SOAK.md")]
     for log in sorted(RESULTS.glob("two-instance_*.log")):
         args += ["--soak", f"{soak_label(log)}={log}"]
-    (ROOT / "docs" / "RESULTS.md").write_text(run(args), encoding="utf-8", newline="\n")
+    report = run(args)
+    v130 = RESULTS / "V130.md"
+    if v130.exists():
+        report = report.rstrip("\n") + "\n\n" + v130.read_text(encoding="utf-8").strip() + "\n"
+    (ROOT / "docs" / "RESULTS.md").write_text(report, encoding="utf-8", newline="\n")
     run([str(p) for p in jsons if p.stem.endswith("_48000")] + ["--readme", str(ROOT / "README.md")])
     return 0
 

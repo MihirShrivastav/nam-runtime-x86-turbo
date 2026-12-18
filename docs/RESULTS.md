@@ -743,5 +743,3 @@ Head-to-head comparison of `namturbo 1.3.0` against `NeuralAmpModelerCore` (comp
 | A2-Lite (2->2 stereo->stereo) | 256 | 18.67 | 303.36 | 16.25x | 7.45e-09 |
 | Sequential: A2-Full + 2048 IR (1->2) | 256 | 129.89 | 527.75 | 4.06x | 6.00e-09 |
 | Sequential: A2-Lite + 2048 IR (1->2) | 256 | 48.64 | 190.81 | 3.92x | 2.97e-09 |
-
-
