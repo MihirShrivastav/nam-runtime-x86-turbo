@@ -7,6 +7,29 @@ The version is defined in `include/namturbo/version.h`.
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-18
+
+### Added
+
+- **`Linear` (FIR / IR) `.nam` model support** (`src/linear_engine.h`, `src/linear_engine.cpp`):
+  - Direct AVX2/FMA FIR convolution for short impulse responses (`<= 512` taps) and zero-latency Uniformly Partitioned FFT Overlap-Save (`256`-sample AVX2 direct head + `512`-point radix-2 FFT tail) for long IRs (`> 512` taps), with zero external dependencies and zero audio-thread allocations.
+  - Supports all upstream `nam::Linear` channel shapes: equal-channel `C->C` (shared kernel + bias), `1->N` (mono-to-stereo/multichannel), and `N->1` (multichannel-to-mono).
+- **`Sequential` composite `.nam` model support** (`src/sequential_engine.h`, `src/sequential_engine.cpp`):
+  - Recursively loads and chains arbitrary sequences of `A2`, `SlimmableContainer`, `Linear`, and nested `Sequential` submodels (up to depth 8) with cross-stage sample-rate and channel-count validation, pre-allocated intermediate buffers, and chained prewarming matching `NeuralAmpModelerCore` to float32 machine epsilon (`~1e-9`).
+- **Native multichannel support (1..8 channels)** across `A2-Full`, `A2-Lite`, `Linear`, `Sequential`, and `Processor`:
+  - Added `ModelInfo::in_channels` and `ModelInfo::out_channels` (`include/namturbo/model.h`).
+  - Added `Processor::process_multi(const float* const* in, float* const* out, int n)` and a `double` overload (`include/namturbo/processor.h`) with per-channel sample-rate conversion, `2x`/`4x` oversampling, and click-free multichannel `prepare_swap` / `commit_swap`.
+  - Existing mono `Processor::process()` remains 100% backwards-compatible with zero overhead.
+- Added `tests/test_sequential_linear.cpp` and `tests/test_multichannel.cpp`.
+
+### Performance (vs `NeuralAmpModelerCore` AVX2 + `NAM_ENABLE_A2_FAST`, 48 kHz)
+
+- `Linear` Direct FIR (`256` taps): **1.7x–1.8x faster** (`Max Diff <= 1.7e-08`).
+- `Linear` Partitioned FFT (`2048`–`48000` taps): **2.1x–3.1x faster** (`Max Diff <= 6.7e-08`).
+- Multichannel `A2-Full` (`1->2`, `2->2`): **4.4x–5.1x faster** (`Max Diff <= 7.5e-09`).
+- Multichannel `A2-Lite` (`1->2`, `2->2`): **15.2x–16.9x faster** (`Max Diff <= 7.5e-09`).
+- `Sequential` (`A2-Full`/`A2-Lite` + `2048`-tap stereo IR): **3.8x–4.2x faster** (`Max Diff <= 6.0e-09`).
+
 ## [1.2.1] - 2026-12-03
 
 ### Fixed
