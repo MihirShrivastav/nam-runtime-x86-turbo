@@ -1,4 +1,6 @@
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <fstream>
 #include <iterator>
@@ -178,8 +180,13 @@ void test_sequential_linear_chain()
   auto m = namturbo::Model::load(s.data(), s.size());
 
   const auto y = run_processor_chunked(m, x, {33, 128, 512});
-  const auto y1 = ref_fir(x, h1, 0.01f);
-  const auto y_ref = ref_fir(y1, h2, 0.0f);
+  // Chain-prewarm reference: prepend silence of length >= h1.size() + h2.size() so stage 2 settles to stage 1's DC.
+  const std::size_t pw = h1.size() + h2.size();
+  std::vector<float> x_ext(pw, 0.0f);
+  x_ext.insert(x_ext.end(), x.begin(), x.end());
+  const auto y1 = ref_fir(x_ext, h1, 0.01f);
+  const auto y2 = ref_fir(y1, h2, 0.0f);
+  const std::vector<float> y_ref(y2.begin() + static_cast<std::ptrdiff_t>(pw), y2.end());
   check(max_abs_diff(y, y_ref) < 1e-4f, "Sequential Linear -> Linear matches chained scalar references");
 }
 
@@ -209,11 +216,15 @@ void test_sequential_a2_plus_linear(const char* a2_path)
         "Sequential Slimmable A2 + Linear preserves both Full and Lite variants");
 
   const auto x = make_signal(2048);
+  const std::size_t pw = h_cab.size();
+  std::vector<float> x_ext(pw, 0.0f);
+  x_ext.insert(x_ext.end(), x.begin(), x.end());
   for (auto var : {namturbo::Variant::Full, namturbo::Variant::Lite})
   {
     const auto y_seq = run_processor_chunked(m_seq, x, {64, 256, 128}, var);
-    const auto y_a2 = run_processor_chunked(m_a2, x, {64, 256, 128}, var);
-    const auto y_ref = ref_fir(y_a2, h_cab, 0.0f);
+    const auto y_a2 = run_processor_chunked(m_a2, x_ext, {64, 256, 128}, var);
+    const auto y_cab = ref_fir(y_a2, h_cab, 0.0f);
+    const std::vector<float> y_ref(y_cab.begin() + static_cast<std::ptrdiff_t>(pw), y_cab.end());
     check(max_abs_diff(y_seq, y_ref) < 1e-4f, "Sequential A2 + Linear matches A2 followed by Linear");
   }
 }

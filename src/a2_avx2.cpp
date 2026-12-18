@@ -228,7 +228,7 @@ public:
     pos_ = initial_pos_;
     silent_count_ = 0;
     idle_ready_ = false;
-    idle_output_ = 0.0f;
+    std::fill(std::begin(idle_output_), std::end(idle_output_), 0.0f);
     for (int l = 0; l < kLayers; ++l)
     {
       const PackedA2FullLayer& L = packed_->layers[l];
@@ -249,16 +249,34 @@ public:
     if (prewarm)
     {
       std::vector<float> zeros(static_cast<size_t>(M_), 0.0f), sink(static_cast<size_t>(M_));
+      const float* in_ptrs[kMaxIoChannels] = {};
+      float* out_ptrs[kMaxIoChannels] = {};
+      for (int c = 0; c < packed_->in_channels; ++c)
+        in_ptrs[c] = zeros.data();
+      for (int c = 0; c < packed_->out_channels; ++c)
+        out_ptrs[c] = sink.data();
       for (int left = a2_receptive_field(); left > 0;)
       {
         const int n = std::min(left, M_);
-        process(zeros.data(), sink.data(), n);
+        process_multi(in_ptrs, out_ptrs, n);
         left -= n;
       }
     }
   }
 
+  int in_channels() const override { return packed_->in_channels; }
+  int out_channels() const override { return packed_->out_channels; }
+
   void process(const float* in, float* out, int n) override
+  {
+    if (packed_->in_channels != 1 || packed_->out_channels != 1)
+      throw std::invalid_argument("A2Avx2::process: mono process() requires a 1->1 model");
+    const float* in_ptrs[1] = {in};
+    float* out_ptrs[1] = {out};
+    process_multi(in_ptrs, out_ptrs, n);
+  }
+
+  void process_multi(const float* const* in, float* const* out, int n) override
   {
     if (n < 1 || n > M_)
       throw std::invalid_argument("A2Avx2::process: n outside 1..max_block (was reset() called?)");
@@ -267,24 +285,58 @@ public:
 #ifdef NAMTURBO_PROFILE
     ++g_prof[kProfBlocks];
 #endif
-    const bool all_zero = is_all_pos_zero(in, n);
+    const PackedA2Full& P = *packed_;
+    const int in_ch = P.in_channels;
+    const int out_ch = P.out_channels;
+
+    bool all_zero = true;
+    for (int ic = 0; ic < in_ch; ++ic)
+    {
+      if (!is_all_pos_zero(in[ic], n))
+      {
+        all_zero = false;
+        break;
+      }
+    }
     if (all_zero && idle_ready_)
     {
-      std::fill(out, out + n, idle_output_);
+      for (int oc = 0; oc < out_ch; ++oc)
+        std::fill(out[oc], out[oc] + n, idle_output_[oc]);
       return;
     }
-    const int tz = all_zero ? n : trailing_pos_zeros(in, n);
+    int tz = n;
+    if (!all_zero)
+    {
+      for (int ic = 0; ic < in_ch; ++ic)
+        tz = std::min(tz, trailing_pos_zeros(in[ic], n));
+    }
 
-    const PackedA2Full& P = *packed_;
     float* X = X_.data();
-    const __m256 rechannel = _mm256_loadu_ps(P.rechannel);
     {
       NAMTURBO_PROF(kProfInput);
-      for (int t = 0; t < n; ++t)
-        _mm256_storeu_ps(X + size_t(t) * C, _mm256_mul_ps(rechannel, _mm256_set1_ps(in[t])));
+      const __m256 rech0 = _mm256_loadu_ps(P.rechannel[0]);
+      if (in_ch == 1)
+      {
+        const float* in0 = in[0];
+        for (int t = 0; t < n; ++t)
+          _mm256_storeu_ps(X + size_t(t) * C, _mm256_mul_ps(rech0, _mm256_set1_ps(in0[t])));
+      }
+      else
+      {
+        __m256 rech[kMaxIoChannels] = {};
+        for (int ic = 0; ic < in_ch; ++ic)
+          rech[ic] = _mm256_loadu_ps(P.rechannel[ic]);
+        for (int t = 0; t < n; ++t)
+        {
+          __m256 acc = _mm256_mul_ps(rech[0], _mm256_set1_ps(in[0][t]));
+          for (int ic = 1; ic < in_ch; ++ic)
+            acc = _mm256_fmadd_ps(rech[ic], _mm256_set1_ps(in[ic][t]), acc);
+          _mm256_storeu_ps(X + size_t(t) * C, acc);
+        }
+      }
     }
     for (int l = 0; l < kLayers; ++l)
-      run_layer(P.layers[l], states_[l], in, n, /*first=*/l == 0, /*last=*/l == kLayers - 1);
+      run_layer(P.layers[l], states_[l], in, in_ch, n, /*first=*/l == 0, /*last=*/l == kLayers - 1);
     run_head(P, out, n);
     pos_ += static_cast<uint32_t>(n);
 
@@ -292,13 +344,16 @@ public:
     silent_count_ = all_zero ? std::min(silent_count_ + n, kRF) : std::min(tz, kRF);
     idle_ready_ = (silent_count_ >= kRF);
     if (idle_ready_)
-      idle_output_ = out[n - 1];
+    {
+      for (int oc = 0; oc < out_ch; ++oc)
+        idle_output_[oc] = out[oc][n - 1];
+    }
   }
 
   int prewarm_samples() const override { return a2_receptive_field(); }
 
 private:
-  void run_layer(const PackedA2FullLayer& L, LayerState& S, const float* in, int n, bool first, bool last)
+  void run_layer(const PackedA2FullLayer& L, LayerState& S, const float* const* in, int in_ch, int n, bool first, bool last)
   {
     float* X = X_.data();
     {
@@ -308,9 +363,23 @@ private:
     {
       NAMTURBO_PROF(kProfConv);
       if (L.K == 6)
-        conv_block<6>(L, S, in, n);
+        conv_block<6>(L, S, in[0], n);
       else
-        conv_block<15>(L, S, in, n); // load_a2_weights guarantees kernel sizes of 6 or 15
+        conv_block<15>(L, S, in[0], n); // load_a2_weights guarantees kernel sizes of 6 or 15
+      if (in_ch > 1)
+      {
+        float* Z = Z_.data();
+        __m256 mx[kMaxIoChannels] = {};
+        for (int ic = 1; ic < in_ch; ++ic)
+          mx[ic] = _mm256_loadu_ps(L.mixin[ic]);
+        for (int t = 0; t < n; ++t)
+        {
+          __m256 z = _mm256_loadu_ps(Z + size_t(t) * C);
+          for (int ic = 1; ic < in_ch; ++ic)
+            z = _mm256_fmadd_ps(mx[ic], _mm256_set1_ps(in[ic][t]), z);
+          _mm256_storeu_ps(Z + size_t(t) * C, z);
+        }
+      }
     }
 
     layer_rest(L, n, first, last);
@@ -325,7 +394,7 @@ private:
     const float* H[K];
     for (int k = 0; k < K; ++k)
       H[k] = S.ring.data() + size_t((pos_ - uint32_t((K - 1 - k) * L.D)) & S.mask) * C;
-    const __m256 bias = _mm256_loadu_ps(L.conv_b), mixin = _mm256_loadu_ps(L.mixin);
+    const __m256 bias = _mm256_loadu_ps(L.conv_b), mixin = _mm256_loadu_ps(L.mixin[0]);
     int t = 0;
     for (; t + kConvTile <= n; t += kConvTile)
       conv_tile<kConvTile, K>(L, H, t, in, Z, bias, mixin);
@@ -403,34 +472,39 @@ private:
     }
   }
 
-  void run_head(const PackedA2Full& P, float* out, int n)
+  void run_head(const PackedA2Full& P, float* const* out, int n)
   {
     NAMTURBO_PROF(kProfHead);
     ring_write(head_ring_.data(), head_R_, head_mask_, M_, pos_, HS_.data(), n);
     const float* Hh[kHeadK];
-    __m256 hw[kHeadK];
     for (int k = 0; k < kHeadK; ++k)
-    {
       Hh[k] = head_ring_.data() + size_t((pos_ - uint32_t(kHeadK - 1 - k)) & head_mask_) * C;
-      hw[k] = _mm256_loadu_ps(P.head_w[k]);
-    }
+
     float* Y = Y_.data();
-    int t = 0;
-    for (; t + 8 <= n; t += 8)
-      head_tile<8>(hw, Hh, t, Y);
-    switch (n - t)
+    for (int oc = 0; oc < P.out_channels; ++oc)
     {
-      case 7: head_tile<7>(hw, Hh, t, Y); break;
-      case 6: head_tile<6>(hw, Hh, t, Y); break;
-      case 5: head_tile<5>(hw, Hh, t, Y); break;
-      case 4: head_tile<4>(hw, Hh, t, Y); break;
-      case 3: head_tile<3>(hw, Hh, t, Y); break;
-      case 2: head_tile<2>(hw, Hh, t, Y); break;
-      case 1: head_tile<1>(hw, Hh, t, Y); break;
-      default: break;
+      __m256 hw[kHeadK];
+      for (int k = 0; k < kHeadK; ++k)
+        hw[k] = _mm256_loadu_ps(P.head_w[oc][k]);
+      int t = 0;
+      for (; t + 8 <= n; t += 8)
+        head_tile<8>(hw, Hh, t, Y);
+      switch (n - t)
+      {
+        case 7: head_tile<7>(hw, Hh, t, Y); break;
+        case 6: head_tile<6>(hw, Hh, t, Y); break;
+        case 5: head_tile<5>(hw, Hh, t, Y); break;
+        case 4: head_tile<4>(hw, Hh, t, Y); break;
+        case 3: head_tile<3>(hw, Hh, t, Y); break;
+        case 2: head_tile<2>(hw, Hh, t, Y); break;
+        case 1: head_tile<1>(hw, Hh, t, Y); break;
+        default: break;
+      }
+      const float hb = P.head_b[oc];
+      float* out_c = out[oc];
+      for (int i = 0; i < n; ++i)
+        out_c[i] = P.head_scale * (Y[i] + hb);
     }
-    for (int i = 0; i < n; ++i)
-      out[i] = P.head_scale * (Y[i] + P.head_b);
   }
 
   std::shared_ptr<const PackedA2Full> packed_;
@@ -441,7 +515,7 @@ private:
   uint32_t pos_ = 0; // logical index of the first frame of the next block; wraps harmlessly (rings are powers of two)
   int silent_count_ = 0;
   bool idle_ready_ = false;
-  float idle_output_ = 0.0f;
+  float idle_output_[kMaxIoChannels] = {};
   int head_R_ = 0;
   uint32_t head_mask_ = 0;
   AlignedFloats head_ring_, X_, Z_, HS_, A_, Y_;

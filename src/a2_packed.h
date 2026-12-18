@@ -17,15 +17,17 @@ struct PackedA2FullLayer
 {
   int K = 0, D = 0, lookback = 0;
   engine_util::AlignedFloats W; // K*64: [tap][in][out], 32-byte aligned
-  float conv_b[8] = {}, mixin[8] = {}, l1x1[64] = {}, l1x1_b[8] = {};
+  float conv_b[8] = {}, mixin[kMaxIoChannels][8] = {}, l1x1[64] = {}, l1x1_b[8] = {};
 };
 
 struct PackedA2Full
 {
-  float rechannel[8] = {};
+  int in_channels = 1, out_channels = 1;
+  float rechannel[kMaxIoChannels][8] = {};
   std::array<PackedA2FullLayer, kLayers> layers{};
-  float head_w[kHeadK][8] = {};
-  float head_b = 0.0f, head_scale = 0.0f;
+  float head_w[kMaxIoChannels][kHeadK][8] = {};
+  float head_b[kMaxIoChannels] = {};
+  float head_scale = 0.0f;
 };
 
 struct PackedA2LiteLayer
@@ -34,24 +36,31 @@ struct PackedA2LiteLayer
   static constexpr int kMaxTaps = 15;
   int K = 0, D = 0, lookback = 0;
   float W[kMaxTaps * C * C] = {}; // [tap][in][out]
-  float conv_b[C] = {}, mixin[C] = {}, l1x1[C * C] = {}, l1x1_b[C] = {};
+  float conv_b[C] = {}, mixin[kMaxIoChannels][C] = {}, l1x1[C * C] = {}, l1x1_b[C] = {};
 };
 
 struct PackedA2Lite
 {
   static constexpr int C = 3;
-  float rechannel[C] = {};
+  int in_channels = 1, out_channels = 1;
+  float rechannel[kMaxIoChannels][C] = {};
   std::array<PackedA2LiteLayer, kLayers> layers{};
-  float head_w[kHeadK][C] = {};
-  float head_b = 0.0f, head_scale = 0.0f;
+  float head_w[kMaxIoChannels][kHeadK][C] = {};
+  float head_b[kMaxIoChannels] = {};
+  float head_scale = 0.0f;
 };
 
 inline std::shared_ptr<const PackedA2Full> pack_a2_full(const A2Weights& w)
 {
   if (w.channels != 8)
     throw std::invalid_argument("pack_a2_full: A2-Full (8 channels) only");
+  if (w.in_channels < 1 || w.in_channels > kMaxIoChannels || w.out_channels < 1 || w.out_channels > kMaxIoChannels)
+    throw std::invalid_argument("pack_a2_full: io channels out of range");
   auto p = std::make_shared<PackedA2Full>();
-  std::copy(w.rechannel.begin(), w.rechannel.begin() + 8, p->rechannel);
+  p->in_channels = w.in_channels;
+  p->out_channels = w.out_channels;
+  for (int ic = 0; ic < w.in_channels; ++ic)
+    std::copy(w.rechannel[ic].begin(), w.rechannel[ic].begin() + 8, p->rechannel[ic]);
   for (int l = 0; l < kLayers; ++l)
   {
     const A2Layer& src = w.layers[l];
@@ -62,13 +71,17 @@ inline std::shared_ptr<const PackedA2Full> pack_a2_full(const A2Weights& w)
     L.W.assign_zero(static_cast<std::size_t>(src.k) * 64);
     std::copy(src.conv.begin(), src.conv.end(), L.W.data());
     std::copy(src.conv_b.begin(), src.conv_b.begin() + 8, L.conv_b);
-    std::copy(src.mixin.begin(), src.mixin.begin() + 8, L.mixin);
+    for (int ic = 0; ic < w.in_channels; ++ic)
+      std::copy(src.mixin[ic].begin(), src.mixin[ic].begin() + 8, L.mixin[ic]);
     std::copy(src.l1x1.begin(), src.l1x1.end(), L.l1x1);
     std::copy(src.l1x1_b.begin(), src.l1x1_b.begin() + 8, L.l1x1_b);
   }
-  for (int k = 0; k < kHeadK; ++k)
-    std::copy(w.head_w[k].begin(), w.head_w[k].begin() + 8, p->head_w[k]);
-  p->head_b = w.head_b;
+  for (int oc = 0; oc < w.out_channels; ++oc)
+  {
+    for (int k = 0; k < kHeadK; ++k)
+      std::copy(w.head_w[oc][k].begin(), w.head_w[oc][k].begin() + 8, p->head_w[oc][k]);
+    p->head_b[oc] = w.head_b[oc];
+  }
   p->head_scale = w.head_scale;
   return p;
 }
@@ -78,8 +91,13 @@ inline std::shared_ptr<const PackedA2Lite> pack_a2_lite(const A2Weights& w)
   constexpr int C = PackedA2Lite::C;
   if (w.channels != C)
     throw std::invalid_argument("pack_a2_lite: A2-Lite (3 channels) only");
+  if (w.in_channels < 1 || w.in_channels > kMaxIoChannels || w.out_channels < 1 || w.out_channels > kMaxIoChannels)
+    throw std::invalid_argument("pack_a2_lite: io channels out of range");
   auto p = std::make_shared<PackedA2Lite>();
-  std::copy(w.rechannel.begin(), w.rechannel.begin() + C, p->rechannel);
+  p->in_channels = w.in_channels;
+  p->out_channels = w.out_channels;
+  for (int ic = 0; ic < w.in_channels; ++ic)
+    std::copy(w.rechannel[ic].begin(), w.rechannel[ic].begin() + C, p->rechannel[ic]);
   for (int l = 0; l < kLayers; ++l)
   {
     const A2Layer& src = w.layers[l];
@@ -91,13 +109,17 @@ inline std::shared_ptr<const PackedA2Lite> pack_a2_lite(const A2Weights& w)
     L.lookback = (src.k - 1) * src.d;
     std::copy(src.conv.begin(), src.conv.end(), L.W);
     std::copy(src.conv_b.begin(), src.conv_b.begin() + C, L.conv_b);
-    std::copy(src.mixin.begin(), src.mixin.begin() + C, L.mixin);
+    for (int ic = 0; ic < w.in_channels; ++ic)
+      std::copy(src.mixin[ic].begin(), src.mixin[ic].begin() + C, L.mixin[ic]);
     std::copy(src.l1x1.begin(), src.l1x1.begin() + C * C, L.l1x1);
     std::copy(src.l1x1_b.begin(), src.l1x1_b.begin() + C, L.l1x1_b);
   }
-  for (int k = 0; k < kHeadK; ++k)
-    std::copy(w.head_w[k].begin(), w.head_w[k].begin() + C, p->head_w[k]);
-  p->head_b = w.head_b;
+  for (int oc = 0; oc < w.out_channels; ++oc)
+  {
+    for (int k = 0; k < kHeadK; ++k)
+      std::copy(w.head_w[oc][k].begin(), w.head_w[oc][k].begin() + C, p->head_w[oc][k]);
+    p->head_b[oc] = w.head_b[oc];
+  }
   p->head_scale = w.head_scale;
   return p;
 }

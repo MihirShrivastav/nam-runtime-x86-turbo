@@ -95,7 +95,7 @@ static void layout_spot_check()
   const int C = 8;
   CHECK(flat.size() == 12146);
   for (int i = 0; i < C; ++i)
-    CHECK(w.rechannel[i] == flat[i]);
+    CHECK(w.rechannel[0][i] == flat[i]);
 
   struct T { int out, in, tap; };
   for (T t : {T{0, 0, 0}, T{3, 5, 2}, T{7, 7, 5}, T{1, 6, 4}})
@@ -112,12 +112,12 @@ static void layout_spot_check()
   const long off3 = layer_offset(C, 3);
   const int K3 = kKernelSizes[3];
   CHECK(w.layers[3].conv_b[2] == flat[off3 + K3 * C * C + 2]);
-  CHECK(w.layers[3].mixin[5] == flat[off3 + K3 * C * C + C + 5]);
+  CHECK(w.layers[3].mixin[0][5] == flat[off3 + K3 * C * C + C + 5]);
   CHECK(w.layers[3].l1x1[4 * C + 1] == flat[off3 + K3 * C * C + 2 * C + 1 * C + 4]);
   CHECK(w.layers[3].l1x1_b[6] == flat[off3 + K3 * C * C + 2 * C + C * C + 6]);
   const long head = layer_offset(C, kLayers);
-  CHECK(w.head_w[7][3] == flat[head + 3 * kHeadK + 7]);
-  CHECK(w.head_b == flat[head + C * kHeadK]);
+  CHECK(w.head_w[0][7][3] == flat[head + 3 * kHeadK + 7]);
+  CHECK(w.head_b[0] == flat[head + C * kHeadK]);
   CHECK(w.head_scale == flat[head + C * kHeadK + 1]);
   CHECK(head + C * kHeadK + 2 == long(flat.size()));
 }

@@ -42,7 +42,8 @@ struct A2Layer
 {
   int k = 0, d = 0;
   std::vector<float> conv; // [tap*C*C + in*C + out], k*C*C floats
-  std::array<float, 8> conv_b{}, mixin{};
+  std::array<float, 8> conv_b{};
+  std::array<std::array<float, 8>, kMaxIoChannels> mixin{}; // [in_ch][out_c]
   std::array<float, 64> l1x1{}; // [in*C + out]
   std::array<float, 8> l1x1_b{};
 };
@@ -50,10 +51,13 @@ struct A2Layer
 struct A2Weights
 {
   int channels = 0; // 3 or 8
-  std::array<float, 8> rechannel{};
+  int in_channels = 1;
+  int out_channels = 1;
+  std::array<std::array<float, 8>, kMaxIoChannels> rechannel{}; // [in_ch][out_c]
   std::array<A2Layer, kLayers> layers{};
-  std::array<std::array<float, 8>, kHeadK> head_w{}; // [tap][in]
-  float head_b = 0.0f, head_scale = 0.0f;
+  std::array<std::array<std::array<float, 8>, kHeadK>, kMaxIoChannels> head_w{}; // [out_ch][tap][in_c]
+  std::array<float, kMaxIoChannels> head_b{};
+  float head_scale = 0.0f;
 };
 
 // What a model file states about itself, besides the weights.
@@ -72,6 +76,32 @@ struct A2File
   std::optional<LinearWeights> linear; // for Linear architecture
   std::vector<A2File> stages;          // non-empty for Sequential architecture
   A2Metadata meta;
+
+  int in_channels() const noexcept
+  {
+    if (!stages.empty())
+      return stages.front().in_channels();
+    if (linear)
+      return linear->in_channels;
+    if (full)
+      return full->in_channels;
+    if (lite)
+      return lite->in_channels;
+    return 1;
+  }
+
+  int out_channels() const noexcept
+  {
+    if (!stages.empty())
+      return stages.back().out_channels();
+    if (linear)
+      return linear->out_channels;
+    if (full)
+      return full->out_channels;
+    if (lite)
+      return lite->out_channels;
+    return 1;
+  }
 };
 
 // The contents of a model file that is in memory. A slimmable file may hold sizes that are not A2-Lite or A2-Full; they are

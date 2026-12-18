@@ -168,10 +168,10 @@ NAMTURBO_FORCEINLINE void finish_vector(const PackedA2LiteLayer& L, __m256 z0, _
   }
 
 template <int FV, int K>
-inline void layer_tile(const PackedA2LiteLayer& L, int stride, const float* const* base, int v0, const float* IN, float* X, float* HS, int Mp,
+inline void layer_tile(const PackedA2LiteLayer& L, int stride, const float* const* base, int v0, const float* IN, int in_ch, float* X, float* HS, int Mp,
                        bool first, bool last)
 {
-  const __m256 mx0 = _mm256_set1_ps(L.mixin[0]), mx1 = _mm256_set1_ps(L.mixin[1]), mx2 = _mm256_set1_ps(L.mixin[2]);
+  const __m256 mx0 = _mm256_set1_ps(L.mixin[0][0]), mx1 = _mm256_set1_ps(L.mixin[0][1]), mx2 = _mm256_set1_ps(L.mixin[0][2]);
   const __m256 b0 = _mm256_set1_ps(L.conv_b[0]), b1 = _mm256_set1_ps(L.conv_b[1]), b2 = _mm256_set1_ps(L.conv_b[2]);
   const __m256 in0 = _mm256_loadu_ps(IN + v0 * 8);
   __m256 in1 = in0, in2 = in0;
@@ -191,6 +191,29 @@ inline void layer_tile(const PackedA2LiteLayer& L, int stride, const float* cons
     a02 = _mm256_fmadd_ps(mx0, in2, b0);
     a12 = _mm256_fmadd_ps(mx1, in2, b1);
     a22 = _mm256_fmadd_ps(mx2, in2, b2);
+  }
+  for (int ic = 1; ic < in_ch; ++ic)
+  {
+    const float* INc = IN + size_t(ic) * Mp;
+    const __m256 m0 = _mm256_set1_ps(L.mixin[ic][0]), m1 = _mm256_set1_ps(L.mixin[ic][1]), m2 = _mm256_set1_ps(L.mixin[ic][2]);
+    const __m256 c0 = _mm256_loadu_ps(INc + v0 * 8);
+    a00 = _mm256_fmadd_ps(m0, c0, a00);
+    a10 = _mm256_fmadd_ps(m1, c0, a10);
+    a20 = _mm256_fmadd_ps(m2, c0, a20);
+    if constexpr (FV > 1)
+    {
+      const __m256 c1 = _mm256_loadu_ps(INc + (v0 + 1) * 8);
+      a01 = _mm256_fmadd_ps(m0, c1, a01);
+      a11 = _mm256_fmadd_ps(m1, c1, a11);
+      a21 = _mm256_fmadd_ps(m2, c1, a21);
+    }
+    if constexpr (FV > 2)
+    {
+      const __m256 c2 = _mm256_loadu_ps(INc + (v0 + 2) * 8);
+      a02 = _mm256_fmadd_ps(m0, c2, a02);
+      a12 = _mm256_fmadd_ps(m1, c2, a12);
+      a22 = _mm256_fmadd_ps(m2, c2, a22);
+    }
   }
   for (int k = 0; k < K; ++k)
   {
@@ -268,7 +291,7 @@ public:
     pos_ = initial_pos_;
     silent_count_ = 0;
     idle_ready_ = false;
-    idle_output_ = 0.0f;
+    std::fill(std::begin(idle_output_), std::end(idle_output_), 0.0f);
     for (int l = 0; l < kLayers; ++l)
     {
       const PackedA2LiteLayer& L = packed_->layers[l];
@@ -284,22 +307,40 @@ public:
     head_ring_.assign_zero(size_t(C) * head_stride_);
     X_.assign_zero(size_t(C) * Mp_);
     HS_.assign_zero(size_t(C) * Mp_);
-    IN_.assign_zero(size_t(Mp_));
+    IN_.assign_zero(size_t(packed_->in_channels) * Mp_);
     Y_.assign_zero(size_t(Mp_));
 
     if (prewarm)
     {
       std::vector<float> zeros(static_cast<size_t>(M_), 0.0f), sink(static_cast<size_t>(M_));
+      const float* in_ptrs[kMaxIoChannels] = {};
+      float* out_ptrs[kMaxIoChannels] = {};
+      for (int c = 0; c < packed_->in_channels; ++c)
+        in_ptrs[c] = zeros.data();
+      for (int c = 0; c < packed_->out_channels; ++c)
+        out_ptrs[c] = sink.data();
       for (int left = a2_receptive_field(); left > 0;)
       {
         const int n = std::min(left, M_);
-        process(zeros.data(), sink.data(), n);
+        process_multi(in_ptrs, out_ptrs, n);
         left -= n;
       }
     }
   }
 
+  int in_channels() const override { return packed_->in_channels; }
+  int out_channels() const override { return packed_->out_channels; }
+
   void process(const float* in, float* out, int n) override
+  {
+    if (packed_->in_channels != 1 || packed_->out_channels != 1)
+      throw std::invalid_argument("A2LiteAvx2::process: mono process() requires a 1->1 model");
+    const float* in_ptrs[1] = {in};
+    float* out_ptrs[1] = {out};
+    process_multi(in_ptrs, out_ptrs, n);
+  }
+
+  void process_multi(const float* const* in, float* const* out, int n) override
   {
     if (n < 1 || n > M_)
       throw std::invalid_argument("A2LiteAvx2::process: n outside 1..max_block (was reset() called?)");
@@ -308,32 +349,72 @@ public:
 #ifdef NAMTURBO_PROFILE
     ++g_prof[kProfBlocks];
 #endif
-    const bool all_zero = is_all_pos_zero(in, n);
+    const PackedA2Lite& P = *packed_;
+    const int in_ch = P.in_channels;
+    const int out_ch = P.out_channels;
+
+    bool all_zero = true;
+    for (int ic = 0; ic < in_ch; ++ic)
+    {
+      if (!is_all_pos_zero(in[ic], n))
+      {
+        all_zero = false;
+        break;
+      }
+    }
     if (all_zero && idle_ready_)
     {
-      std::fill(out, out + n, idle_output_);
+      for (int oc = 0; oc < out_ch; ++oc)
+        std::fill(out[oc], out[oc] + n, idle_output_[oc]);
       return;
     }
-    const int tz = all_zero ? n : trailing_pos_zeros(in, n);
+    int tz = n;
+    if (!all_zero)
+    {
+      for (int ic = 0; ic < in_ch; ++ic)
+        tz = std::min(tz, trailing_pos_zeros(in[ic], n));
+    }
 
-    const PackedA2Lite& P = *packed_;
     const int nv = (n + 7) / 8; // vectors of 8 frames, the last possibly partly empty
     float* IN = IN_.data();
     float* X = X_.data();
     {
       NAMTURBO_PROF(kProfInput);
-      copy_floats(IN, in, n); // `out` may be the same buffer as `in`: it is only written at the end
-      for (int i = n; i < nv * 8; ++i)
-        IN[i] = 0.0f;
-      for (int c = 0; c < C; ++c)
+      for (int ic = 0; ic < in_ch; ++ic)
       {
-        const __m256 r = _mm256_set1_ps(P.rechannel[c]);
-        for (int v = 0; v < nv; ++v)
-          _mm256_storeu_ps(X + c * Mp_ + v * 8, _mm256_mul_ps(r, _mm256_loadu_ps(IN + v * 8)));
+        float* INc = IN + size_t(ic) * Mp_;
+        copy_floats(INc, in[ic], n); // `out` may alias `in`: it is only written at the end
+        for (int i = n; i < nv * 8; ++i)
+          INc[i] = 0.0f;
+      }
+      if (in_ch == 1)
+      {
+        for (int c = 0; c < C; ++c)
+        {
+          const __m256 r0 = _mm256_set1_ps(P.rechannel[0][c]);
+          for (int v = 0; v < nv; ++v)
+            _mm256_storeu_ps(X + c * Mp_ + v * 8, _mm256_mul_ps(r0, _mm256_loadu_ps(IN + v * 8)));
+        }
+      }
+      else
+      {
+        for (int c = 0; c < C; ++c)
+        {
+          __m256 rv[kMaxIoChannels] = {};
+          for (int ic = 0; ic < in_ch; ++ic)
+            rv[ic] = _mm256_set1_ps(P.rechannel[ic][c]);
+          for (int v = 0; v < nv; ++v)
+          {
+            __m256 acc = _mm256_mul_ps(rv[0], _mm256_loadu_ps(IN + v * 8));
+            for (int ic = 1; ic < in_ch; ++ic)
+              acc = _mm256_fmadd_ps(rv[ic], _mm256_loadu_ps(IN + size_t(ic) * Mp_ + v * 8), acc);
+            _mm256_storeu_ps(X + c * Mp_ + v * 8, acc);
+          }
+        }
       }
     }
     for (int l = 0; l < kLayers; ++l)
-      run_layer(P.layers[l], states_[l], n, nv, /*first=*/l == 0, /*last=*/l == kLayers - 1);
+      run_layer(P.layers[l], states_[l], in_ch, n, nv, /*first=*/l == 0, /*last=*/l == kLayers - 1);
     run_head(P, out, n, nv);
     pos_ += static_cast<uint32_t>(n);
 
@@ -341,13 +422,16 @@ public:
     silent_count_ = all_zero ? std::min(silent_count_ + n, kRF) : std::min(tz, kRF);
     idle_ready_ = (silent_count_ >= kRF);
     if (idle_ready_)
-      idle_output_ = out[n - 1];
+    {
+      for (int oc = 0; oc < out_ch; ++oc)
+        idle_output_[oc] = out[oc][n - 1];
+    }
   }
 
   int prewarm_samples() const override { return a2_receptive_field(); }
 
 private:
-  void run_layer(const PackedA2LiteLayer& L, LayerState& S, int n, int nv, bool first, bool last)
+  void run_layer(const PackedA2LiteLayer& L, LayerState& S, int in_ch, int n, int nv, bool first, bool last)
   {
     {
       NAMTURBO_PROF(kProfRing);
@@ -356,25 +440,25 @@ private:
     }
     NAMTURBO_PROF(kProfTiles);
     if (L.K == 6)
-      layer_tiles<6>(L, S, nv, first, last);
+      layer_tiles<6>(L, S, in_ch, nv, first, last);
     else
-      layer_tiles<15>(L, S, nv, first, last); // load_a2_weights guarantees kernel sizes of 6 or 15
+      layer_tiles<15>(L, S, in_ch, nv, first, last); // load_a2_weights guarantees kernel sizes of 6 or 15
   }
 
   // The window for tap k starts at logical index pos_ - (K-1-k)*D. K is a compile-time parameter.
   template <int K>
-  void layer_tiles(const PackedA2LiteLayer& L, const LayerState& S, int nv, bool first, bool last)
+  void layer_tiles(const PackedA2LiteLayer& L, const LayerState& S, int in_ch, int nv, bool first, bool last)
   {
     const float* base[K];
     for (int k = 0; k < K; ++k)
       base[k] = S.ring.data() + ((pos_ - uint32_t((K - 1 - k) * L.D)) & S.mask);
     int v = 0;
     for (; v + 3 <= nv; v += 3)
-      layer_tile<3, K>(L, S.stride, base, v, IN_.data(), X_.data(), HS_.data(), Mp_, first, last);
+      layer_tile<3, K>(L, S.stride, base, v, IN_.data(), in_ch, X_.data(), HS_.data(), Mp_, first, last);
     switch (nv - v)
     {
-      case 2: layer_tile<2, K>(L, S.stride, base, v, IN_.data(), X_.data(), HS_.data(), Mp_, first, last); break;
-      case 1: layer_tile<1, K>(L, S.stride, base, v, IN_.data(), X_.data(), HS_.data(), Mp_, first, last); break;
+      case 2: layer_tile<2, K>(L, S.stride, base, v, IN_.data(), in_ch, X_.data(), HS_.data(), Mp_, first, last); break;
+      case 1: layer_tile<1, K>(L, S.stride, base, v, IN_.data(), in_ch, X_.data(), HS_.data(), Mp_, first, last); break;
       default: break;
     }
   }
@@ -382,15 +466,15 @@ private:
   // Head: y = head_b + sum over 16 taps and 3 channels of w * head_sum, then scaled. One accumulator per vector,
   // up to 8 vectors at a time, each summed in the same order as the scalar reference.
   template <int T>
-  void head_tile(const PackedA2Lite& P, const float* const* hb, int v0)
+  void head_tile(const PackedA2Lite& P, int oc, const float* const* hb, int v0)
   {
     __m256 acc[T];
     for (int u = 0; u < T; ++u)
-      acc[u] = _mm256_set1_ps(P.head_b);
+      acc[u] = _mm256_set1_ps(P.head_b[oc]);
     for (int k = 0; k < kHeadK; ++k)
       for (int j = 0; j < C; ++j)
       {
-        const __m256 wb = _mm256_set1_ps(P.head_w[k][j]);
+        const __m256 wb = _mm256_set1_ps(P.head_w[oc][k][j]);
         for (int u = 0; u < T; ++u)
           acc[u] = _mm256_fmadd_ps(wb, _mm256_loadu_ps(hb[k] + j * head_stride_ + (v0 + u) * 8), acc[u]);
       }
@@ -399,7 +483,7 @@ private:
       _mm256_storeu_ps(Y_.data() + (v0 + u) * 8, _mm256_mul_ps(scale, acc[u]));
   }
 
-  void run_head(const PackedA2Lite& P, float* out, int n, int nv)
+  void run_head(const PackedA2Lite& P, float* const* out, int n, int nv)
   {
     NAMTURBO_PROF(kProfHead);
     for (int c = 0; c < C; ++c)
@@ -407,21 +491,24 @@ private:
     const float* hb[kHeadK];
     for (int k = 0; k < kHeadK; ++k)
       hb[k] = head_ring_.data() + ((pos_ - uint32_t(kHeadK - 1 - k)) & head_mask_);
-    int v = 0;
-    for (; v + 8 <= nv; v += 8)
-      head_tile<8>(P, hb, v);
-    switch (nv - v)
+    for (int oc = 0; oc < P.out_channels; ++oc)
     {
-      case 7: head_tile<7>(P, hb, v); break;
-      case 6: head_tile<6>(P, hb, v); break;
-      case 5: head_tile<5>(P, hb, v); break;
-      case 4: head_tile<4>(P, hb, v); break;
-      case 3: head_tile<3>(P, hb, v); break;
-      case 2: head_tile<2>(P, hb, v); break;
-      case 1: head_tile<1>(P, hb, v); break;
-      default: break;
+      int v = 0;
+      for (; v + 8 <= nv; v += 8)
+        head_tile<8>(P, oc, hb, v);
+      switch (nv - v)
+      {
+        case 7: head_tile<7>(P, oc, hb, v); break;
+        case 6: head_tile<6>(P, oc, hb, v); break;
+        case 5: head_tile<5>(P, oc, hb, v); break;
+        case 4: head_tile<4>(P, oc, hb, v); break;
+        case 3: head_tile<3>(P, oc, hb, v); break;
+        case 2: head_tile<2>(P, oc, hb, v); break;
+        case 1: head_tile<1>(P, oc, hb, v); break;
+        default: break;
+      }
+      copy_floats(out[oc], Y_.data(), n);
     }
-    copy_floats(out, Y_.data(), n);
   }
 
   std::shared_ptr<const PackedA2Lite> packed_;
@@ -432,7 +519,7 @@ private:
   uint32_t pos_ = 0; // logical index of the first frame of the next block; wraps harmlessly (rings are powers of two)
   int silent_count_ = 0;
   bool idle_ready_ = false;
-  float idle_output_ = 0.0f;
+  float idle_output_[kMaxIoChannels] = {};
   int head_R_ = 0, head_stride_ = 0;
   uint32_t head_mask_ = 0;
   AlignedFloats head_ring_, X_, HS_, IN_, Y_;

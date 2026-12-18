@@ -31,6 +31,8 @@ std::shared_ptr<const Model::Impl> Model::Impl::build(const A2File& parsed)
   impl->info.loudness_db = parsed.meta.loudness_db;
   impl->info.input_level_dbu = parsed.meta.input_level_dbu;
   impl->info.output_level_dbu = parsed.meta.output_level_dbu;
+  impl->info.in_channels = parsed.in_channels();
+  impl->info.out_channels = parsed.out_channels();
 
   if (!parsed.stages.empty())
   {

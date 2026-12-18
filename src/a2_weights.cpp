@@ -1,5 +1,6 @@
 #include "a2_weights.h"
 
+#include <algorithm>
 #include <cmath>
 #include <fstream>
 #include <iterator>
@@ -34,8 +35,8 @@ bool inactive(const json& layer, const char* key)
   return it == layer.end() || it->is_null() || !it->value("active", false);
 }
 
-// Returns the channel count (3 or 8) after checking every architectural knob.
-int validate_a2_shape(const json& cfg)
+// Returns the channel count (3 or 8) after checking every architectural knob, and fills in_ch / out_ch.
+int validate_a2_shape(const json& cfg, int& out_in_ch, int& out_out_ch)
 {
   auto layers_it = cfg.find("layers");
   require(layers_it != cfg.end() && layers_it->is_array() && layers_it->size() == 1, "it does not have exactly one layer array");
@@ -46,7 +47,9 @@ int validate_a2_shape(const json& cfg)
   require(cfg.contains("head_scale") && cfg["head_scale"].is_number(), "head_scale is missing");
 
   const json& la = (*layers_it)[0];
-  require(la.value("input_size", 0) == 1 && la.value("condition_size", 0) == 1, "input_size and condition_size are not 1");
+  const int in_ch = la.value("input_size", 0);
+  const int cond_ch = la.value("condition_size", 0);
+  require(in_ch >= 1 && cond_ch == in_ch, "input_size and condition_size must match and be >= 1");
   const int ch = la.value("channels", 0);
   require(ch == la.value("bottleneck", 0), "the bottleneck does not equal the channel count");
 
@@ -84,14 +87,20 @@ int validate_a2_shape(const json& cfg)
   require(sl == la.end() || sl->is_null(), "it slims by channels");
 
   auto hd = la.find("head");
-  require(hd != la.end() && hd->value("out_channels", 0) == 1 && hd->value("kernel_size", 0) == kHeadK &&
+  const int out_ch = (hd != la.end() && hd->is_object()) ? hd->value("out_channels", 0) : 0;
+  require(hd != la.end() && out_ch >= 1 && hd->value("kernel_size", 0) == kHeadK &&
             hd->value("bias", false),
-          "the head is not a convolution with 1 output, kernel 16 and a bias");
+          "the head is not a convolution with out_channels >= 1, kernel 16 and a bias");
 
-  // Everything matches the A2 pattern; only the size can still be one this library does not run.
+  // Everything matches the A2 pattern; check channel bounds and A2 size.
+  if (in_ch > kMaxIoChannels || out_ch > kMaxIoChannels)
+    throw Error(ErrorCode::UnsupportedShape, "A2 I/O channel count (" + std::to_string(in_ch) + " -> " +
+                                               std::to_string(out_ch) + ") exceeds maximum " + std::to_string(kMaxIoChannels));
   if (ch != 3 && ch != 8)
     throw Error(ErrorCode::UnsupportedShape, "this is an A2 model with " + std::to_string(ch) +
                                                " channels; this library runs A2-Lite (3 channels) and A2-Full (8 channels)");
+  out_in_ch = in_ch;
+  out_out_ch = out_ch;
   return ch;
 }
 
@@ -104,8 +113,10 @@ A2Weights parse_wavenet(const json& model)
 
   const json& cfg = model.at("config");
   A2Weights out;
-  out.channels = validate_a2_shape(cfg);
+  out.channels = validate_a2_shape(cfg, out.in_channels, out.out_channels);
   const int C = out.channels;
+  const int in_ch = out.in_channels;
+  const int out_ch = out.out_channels;
 
   const std::vector<float> flat = model.at("weights").get<std::vector<float>>();
   for (float w : flat)
@@ -118,8 +129,9 @@ A2Weights parse_wavenet(const json& model)
     return flat[pos++];
   };
 
-  for (int i = 0; i < C; ++i)
-    out.rechannel[i] = take();
+  for (int o = 0; o < C; ++o)
+    for (int ic = 0; ic < in_ch; ++ic)
+      out.rechannel[static_cast<std::size_t>(ic)][static_cast<std::size_t>(o)] = take();
   for (int li = 0; li < kLayers; ++li)
   {
     A2Layer& L = out.layers[li];
@@ -133,17 +145,20 @@ A2Weights parse_wavenet(const json& model)
     for (int o = 0; o < C; ++o)
       L.conv_b[o] = take();
     for (int o = 0; o < C; ++o)
-      L.mixin[o] = take();
+      for (int ic = 0; ic < in_ch; ++ic)
+        L.mixin[static_cast<std::size_t>(ic)][static_cast<std::size_t>(o)] = take();
     for (int o = 0; o < C; ++o)
       for (int in = 0; in < C; ++in)
         L.l1x1[in * C + o] = take();
     for (int o = 0; o < C; ++o)
       L.l1x1_b[o] = take();
   }
-  for (int in = 0; in < C; ++in)
-    for (int t = 0; t < kHeadK; ++t)
-      out.head_w[t][in] = take();
-  out.head_b = take();
+  for (int oc = 0; oc < out_ch; ++oc)
+    for (int in = 0; in < C; ++in)
+      for (int t = 0; t < kHeadK; ++t)
+        out.head_w[static_cast<std::size_t>(oc)][static_cast<std::size_t>(t)][static_cast<std::size_t>(in)] = take();
+  for (int oc = 0; oc < out_ch; ++oc)
+    out.head_b[static_cast<std::size_t>(oc)] = take();
   out.head_scale = take();
 
   if (pos != flat.size())
@@ -230,34 +245,50 @@ LinearWeights parse_linear(const json& model)
 
   if (receptive_field < 1 || receptive_field > 2000000)
     throw Error(ErrorCode::UnsupportedShape, "Linear receptive_field must be between 1 and 2,000,000");
-  if (in_ch != 1 || out_ch != 1)
-    throw Error(ErrorCode::UnsupportedShape, "Linear model must be mono (in_channels=1, out_channels=1)");
+  if (in_ch < 1 || in_ch > kMaxIoChannels || out_ch < 1 || out_ch > kMaxIoChannels)
+    throw Error(ErrorCode::UnsupportedShape, "Linear channel count out of supported range 1.." + std::to_string(kMaxIoChannels));
+  if (in_ch != out_ch && in_ch != 1 && out_ch != 1)
+    throw Error(ErrorCode::UnsupportedShape, "Linear requires equal channel counts or one input/output channel");
+
+  const int kernels = (in_ch == out_ch) ? 1 : std::max(in_ch, out_ch);
+  const int biases = (in_ch == out_ch) ? 1 : out_ch;
 
   const json& weights = model.at("weights");
   if (!weights.is_array())
     throw Error(ErrorCode::InvalidFile, "Linear weights must be a JSON array");
-  const std::size_t expected = static_cast<std::size_t>(receptive_field) + (has_bias ? 1u : 0u);
+  const std::size_t coeff_count = static_cast<std::size_t>(receptive_field) * static_cast<std::size_t>(kernels);
+  const std::size_t expected = coeff_count + (has_bias ? static_cast<std::size_t>(biases) : 0u);
   if (weights.size() != expected)
-    throw Error(ErrorCode::InvalidFile, "Linear weight count does not match receptive_field and bias");
+    throw Error(ErrorCode::InvalidFile, "Linear weight count does not match receptive_field, channels, and bias");
 
   LinearWeights lw;
   lw.in_channels = in_ch;
   lw.out_channels = out_ch;
   lw.receptive_field = receptive_field;
-  lw.impulse.resize(static_cast<std::size_t>(receptive_field));
-  for (int i = 0; i < receptive_field; ++i)
+  lw.impulses.resize(static_cast<std::size_t>(kernels));
+  std::size_t pos = 0;
+  for (int k = 0; k < kernels; ++k)
   {
-    const float v = weights[static_cast<std::size_t>(i)].get<float>();
-    if (!std::isfinite(v))
-      throw Error(ErrorCode::InvalidFile, "Linear weight is not finite");
-    lw.impulse[static_cast<std::size_t>(i)] = v;
+    auto& imp = lw.impulses[static_cast<std::size_t>(k)];
+    imp.resize(static_cast<std::size_t>(receptive_field));
+    for (int i = 0; i < receptive_field; ++i)
+    {
+      const float v = weights[pos++].get<float>();
+      if (!std::isfinite(v))
+        throw Error(ErrorCode::InvalidFile, "Linear weight is not finite");
+      imp[static_cast<std::size_t>(i)] = v;
+    }
   }
+  lw.biases.assign(static_cast<std::size_t>(biases), 0.0f);
   if (has_bias)
   {
-    const float b = weights[static_cast<std::size_t>(receptive_field)].get<float>();
-    if (!std::isfinite(b))
-      throw Error(ErrorCode::InvalidFile, "Linear bias is not finite");
-    lw.bias = b;
+    for (int b = 0; b < biases; ++b)
+    {
+      const float bv = weights[pos++].get<float>();
+      if (!std::isfinite(bv))
+        throw Error(ErrorCode::InvalidFile, "Linear bias is not finite");
+      lw.biases[static_cast<std::size_t>(b)] = bv;
+    }
   }
   return lw;
 }
@@ -298,6 +329,9 @@ A2File parse_model_object(const json& file, int depth)
     }
     if (!out.lite && !out.full)
       throw *first_error;
+    if (out.lite && out.full &&
+        (out.lite->in_channels != out.full->in_channels || out.lite->out_channels != out.full->out_channels))
+      throw Error(ErrorCode::UnsupportedShape, "SlimmableContainer submodels have mismatched I/O channel counts");
   }
   else if (arch == "Linear")
   {
@@ -330,6 +364,10 @@ A2File parse_model_object(const json& file, int depth)
           throw Error(ErrorCode::InvalidFile, "Sequential: child submodel sample rate mismatch");
         }
       }
+      if (!out.stages.empty() && out.stages.back().out_channels() != stage.in_channels())
+        throw Error(ErrorCode::UnsupportedShape, "Sequential: adjacent stage channel count mismatch (" +
+                                                   std::to_string(out.stages.back().out_channels()) + " vs " +
+                                                   std::to_string(stage.in_channels()) + ")");
       out.stages.push_back(std::move(stage));
     }
   }

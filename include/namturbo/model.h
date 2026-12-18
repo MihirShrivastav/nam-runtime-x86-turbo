@@ -25,6 +25,8 @@ struct ModelInfo
   std::optional<double> output_level_dbu; // idem
   bool has_lite = false;             // which variants the file contains
   bool has_full = false;
+  int in_channels = 1;               // number of audio input channels (1 = mono, 2 = stereo, etc.)
+  int out_channels = 1;              // number of audio output channels (1 = mono, 2 = stereo, etc.)
 };
 
 // Immutable after loading: every member function can be called from any thread at the same time.
