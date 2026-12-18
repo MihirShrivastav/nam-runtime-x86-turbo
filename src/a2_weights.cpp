@@ -220,48 +220,133 @@ std::string read_model_file(const std::filesystem::path& path)
   return text;
 }
 
+LinearWeights parse_linear(const json& model)
+{
+  const json& cfg = model.at("config");
+  const int receptive_field = cfg.at("receptive_field").get<int>();
+  const bool has_bias = cfg.at("bias").get<bool>();
+  const int in_ch = cfg.value("in_channels", 1);
+  const int out_ch = cfg.value("out_channels", 1);
+
+  if (receptive_field < 1 || receptive_field > 2000000)
+    throw Error(ErrorCode::UnsupportedShape, "Linear receptive_field must be between 1 and 2,000,000");
+  if (in_ch != 1 || out_ch != 1)
+    throw Error(ErrorCode::UnsupportedShape, "Linear model must be mono (in_channels=1, out_channels=1)");
+
+  const json& weights = model.at("weights");
+  if (!weights.is_array())
+    throw Error(ErrorCode::InvalidFile, "Linear weights must be a JSON array");
+  const std::size_t expected = static_cast<std::size_t>(receptive_field) + (has_bias ? 1u : 0u);
+  if (weights.size() != expected)
+    throw Error(ErrorCode::InvalidFile, "Linear weight count does not match receptive_field and bias");
+
+  LinearWeights lw;
+  lw.in_channels = in_ch;
+  lw.out_channels = out_ch;
+  lw.receptive_field = receptive_field;
+  lw.impulse.resize(static_cast<std::size_t>(receptive_field));
+  for (int i = 0; i < receptive_field; ++i)
+  {
+    const float v = weights[static_cast<std::size_t>(i)].get<float>();
+    if (!std::isfinite(v))
+      throw Error(ErrorCode::InvalidFile, "Linear weight is not finite");
+    lw.impulse[static_cast<std::size_t>(i)] = v;
+  }
+  if (has_bias)
+  {
+    const float b = weights[static_cast<std::size_t>(receptive_field)].get<float>();
+    if (!std::isfinite(b))
+      throw Error(ErrorCode::InvalidFile, "Linear bias is not finite");
+    lw.bias = b;
+  }
+  return lw;
+}
+
+A2File parse_model_object(const json& file, int depth)
+{
+  if (depth > 8)
+    throw Error(ErrorCode::InvalidFile, "Sequential model nesting exceeds maximum depth");
+  if (!file.is_object())
+    throw Error(ErrorCode::InvalidFile, "the file is JSON but not a NAM model file");
+
+  A2File out;
+  read_meta(file, out.meta);
+  const std::string arch = file.value("architecture", std::string());
+
+  if (arch == "SlimmableContainer")
+  {
+    const json& subs = file.at("config").at("submodels");
+    if (!subs.is_array() || subs.empty())
+      throw Error(ErrorCode::InvalidFile, "the slimmable model has no submodels");
+    std::optional<Error> first_error;
+    for (const json& s : subs)
+    {
+      const json& m = s.at("model");
+      try
+      {
+        A2Weights w = parse_wavenet(m);
+        std::optional<A2Weights>& slot = (w.channels == 3) ? out.lite : out.full;
+        if (!slot)
+          slot = std::move(w);
+        read_meta(m, out.meta); // fills only what the container itself did not state
+      }
+      catch (const Error& e)
+      {
+        if (!first_error)
+          first_error = e;
+      }
+    }
+    if (!out.lite && !out.full)
+      throw *first_error;
+  }
+  else if (arch == "Linear")
+  {
+    out.linear = parse_linear(file);
+  }
+  else if (arch == "Sequential")
+  {
+    const json& cfg = file.at("config");
+    if (!cfg.contains("models") || !cfg.at("models").is_array() || cfg.at("models").empty())
+      throw Error(ErrorCode::InvalidFile, "Sequential: config.models must be a non-empty array");
+    if (file.contains("weights") && file.at("weights").is_array() && !file.at("weights").empty())
+      throw Error(ErrorCode::InvalidFile, "Sequential: top-level weights must be empty");
+
+    const json& models = cfg.at("models");
+    out.stages.reserve(models.size());
+    for (const json& child : models)
+    {
+      if (!child.is_object() || !child.contains("architecture") || !child.contains("config") || !child.contains("weights"))
+        throw Error(ErrorCode::InvalidFile, "Sequential: each child must be a complete NAM model object");
+      A2File stage = parse_model_object(child, depth + 1);
+      if (stage.meta.sample_rate_stated)
+      {
+        if (!out.meta.sample_rate_stated)
+        {
+          out.meta.sample_rate = stage.meta.sample_rate;
+          out.meta.sample_rate_stated = true;
+        }
+        else if (std::abs(stage.meta.sample_rate - out.meta.sample_rate) > 1e-6)
+        {
+          throw Error(ErrorCode::InvalidFile, "Sequential: child submodel sample rate mismatch");
+        }
+      }
+      out.stages.push_back(std::move(stage));
+    }
+  }
+  else
+  {
+    A2Weights w = parse_wavenet(file);
+    (w.channels == 3 ? out.lite : out.full) = std::move(w);
+  }
+  return out;
+}
+
 A2File parse_a2_file(const void* data, std::size_t size)
 {
   const json file = parse_json(data, size);
-  if (!file.is_object())
-    throw Error(ErrorCode::InvalidFile, "the file is JSON but not a NAM model file");
   try
   {
-    A2File out;
-    read_meta(file, out.meta);
-    const std::string arch = file.value("architecture", std::string());
-    if (arch == "SlimmableContainer")
-    {
-      const json& subs = file.at("config").at("submodels");
-      if (!subs.is_array() || subs.empty())
-        throw Error(ErrorCode::InvalidFile, "the slimmable model has no submodels");
-      std::optional<Error> first_error;
-      for (const json& s : subs)
-      {
-        const json& m = s.at("model");
-        try
-        {
-          A2Weights w = parse_wavenet(m);
-          std::optional<A2Weights>& slot = (w.channels == 3) ? out.lite : out.full;
-          if (!slot)
-            slot = std::move(w);
-          read_meta(m, out.meta); // fills only what the container itself did not state
-        }
-        catch (const Error& e)
-        {
-          if (!first_error)
-            first_error = e;
-        }
-      }
-      if (!out.lite && !out.full)
-        throw *first_error;
-    }
-    else
-    {
-      A2Weights w = parse_wavenet(file);
-      (w.channels == 3 ? out.lite : out.full) = std::move(w);
-    }
-    return out;
+    return parse_model_object(file, 0);
   }
   catch (const json::exception& e)
   {

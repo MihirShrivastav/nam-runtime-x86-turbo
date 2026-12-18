@@ -14,11 +14,13 @@
 #include "a2_avx2.h"
 #include "a2_dispatch.h"
 #include "a2_engine.h"
+#include "linear_engine.h"
 #include "model_impl.h"
 #include "monitor.h"
 #include "namturbo/cpu.h"
 #include "namturbo/error.h"
 #include "resampler.h"
+#include "sequential_engine.h"
 
 namespace namturbo
 {
@@ -134,6 +136,55 @@ struct Processor::Impl
   void run_policy();
 
   // ---- control thread ---------------------------------------------------------------------------------------------------------
+
+  static std::unique_ptr<A2Engine> make_engine(const Model& model, Variant variant, int engine_block, bool prewarm = true)
+  {
+    try
+    {
+      std::unique_ptr<A2Engine> engine = model.impl_->make_engine_raw(variant);
+      engine->reset(engine_block, prewarm);
+      return engine;
+    }
+    catch (const std::invalid_argument& e)
+    {
+      throw Error(ErrorCode::InvalidArgument, e.what());
+    }
+    catch (const std::runtime_error& e)
+    {
+      throw Error(ErrorCode::CpuUnsupported, e.what());
+    }
+  }
+
+  static double measure_cost_ratio(const Model& model)
+  {
+    if (!model.info().has_full || !model.info().has_lite || !model.impl_->has_slimmable_a2())
+      return 0.0;
+    try
+    {
+      auto time_engine = [](std::unique_ptr<A2Engine> engine) {
+        engine->reset(64);
+        std::vector<float> in(64), out(64);
+        for (int i = 0; i < 64; ++i)
+          in[static_cast<std::size_t>(i)] = 0.1f * std::sin(0.31f * float(i)) + 0.02f * float((i * 7919) % 13 - 6) / 6.0f;
+        double best = 1e300;
+        for (int trial = 0; trial < 7; ++trial)
+        {
+          const auto t0 = std::chrono::steady_clock::now();
+          for (int i = 0; i < 150; ++i)
+            engine->process(in.data(), out.data(), 64);
+          best = std::min(best, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        }
+        return best;
+      };
+      const double full = time_engine(model.impl_->make_engine_raw(Variant::Full));
+      const double lite = time_engine(model.impl_->make_engine_raw(Variant::Lite));
+      return lite > 0.0 ? full / lite : 0.0;
+    }
+    catch (const std::exception&)
+    {
+      return 0.0;
+    }
+  }
 
   // Frees everything that belongs to swaps. Not while process() runs.
   void discard_swaps()
@@ -412,26 +463,6 @@ Processor::~Processor() = default;
 
 namespace
 {
-// An engine sharing immutable prepacked weights for `variant`, ready to run blocks of up to `engine_block` samples.
-std::unique_ptr<A2Engine> make_engine(const std::shared_ptr<const PackedA2Full>& full, const std::shared_ptr<const PackedA2Lite>& lite,
-                                      Variant variant, int engine_block, bool prewarm = true)
-{
-  try
-  {
-    std::unique_ptr<A2Engine> engine = (variant == Variant::Full) ? make_a2_avx2_packed(full) : make_a2_lite_avx2_packed(lite);
-    engine->reset(engine_block, prewarm);
-    return engine;
-  }
-  catch (const std::invalid_argument& e)
-  {
-    throw Error(ErrorCode::InvalidArgument, e.what());
-  }
-  catch (const std::runtime_error& e)
-  {
-    throw Error(ErrorCode::CpuUnsupported, e.what());
-  }
-}
-
 // The preferred variant if the model has it, otherwise the other one.
 Variant usable_variant(const Model& model, Variant wanted)
 {
@@ -446,38 +477,6 @@ void validate_adaptive(const AdaptiveConfig& c)
     throw Error(ErrorCode::InvalidArgument, "the adaptive thresholds must satisfy 0 < low_load < high_load");
   if (!(c.smoothing_ms > 0.0) || !(c.down_after_ms >= 0.0) || !(c.up_after_ms >= 0.0))
     throw Error(ErrorCode::InvalidArgument, "smoothing_ms must be positive and the hold times must not be negative");
-}
-
-// How much more A2-Full costs than A2-Lite per sample, measured now on this machine with throw-away engines (a few milliseconds);
-// 0 if the model lacks one of the variants.
-double measure_cost_ratio(const std::shared_ptr<const PackedA2Full>& full_weights, const std::shared_ptr<const PackedA2Lite>& lite_weights)
-{
-  if (!full_weights || !lite_weights)
-    return 0.0;
-  try
-  {
-    auto time_engine = [](std::unique_ptr<A2Engine> engine) {
-      engine->reset(64);
-      std::vector<float> in(64), out(64);
-      for (int i = 0; i < 64; ++i)
-        in[static_cast<std::size_t>(i)] = 0.1f * std::sin(0.31f * float(i)) + 0.02f * float((i * 7919) % 13 - 6) / 6.0f;
-      double best = 1e300;
-      for (int trial = 0; trial < 7; ++trial)
-      {
-        const auto t0 = std::chrono::steady_clock::now();
-        for (int i = 0; i < 150; ++i)
-          engine->process(in.data(), out.data(), 64);
-        best = std::min(best, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-      }
-      return best;
-    };
-    const double full = time_engine(make_a2_avx2_packed(full_weights)), lite = time_engine(make_a2_lite_avx2_packed(lite_weights));
-    return lite > 0.0 ? full / lite : 0.0;
-  }
-  catch (const std::exception&)
-  {
-    return 0.0;
-  }
 }
 } // namespace
 
@@ -521,7 +520,7 @@ void Processor::prepare(const ProcessorConfig& config)
   slot->variant = variant;
   slot->num_engines = os_factor;
   for (int i = 0; i < os_factor; ++i)
-    slot->engines[static_cast<std::size_t>(i)] = make_engine(m.packed_full, m.packed_lite, variant, engine_block);
+    slot->engines[static_cast<std::size_t>(i)] = Impl::make_engine(*target_model, variant, engine_block);
 
   const int fade_len = static_cast<int>(std::lround(config.swap_fade_ms * 1e-3 * model_hz));
   std::vector<float> fade_table(static_cast<std::size_t>(fade_len));
@@ -546,7 +545,7 @@ void Processor::prepare(const ProcessorConfig& config)
     for (auto& h : history[static_cast<std::size_t>(i)])
       h.store(0.0f, std::memory_order_relaxed);
   }
-  const double cost_ratio = config.adaptive.enabled ? measure_cost_ratio(m.packed_full, m.packed_lite) : 0.0;
+  const double cost_ratio = config.adaptive.enabled ? Impl::measure_cost_ratio(*target_model) : 0.0;
 
   const int rc_lat = converter ? converter->latency_samples() : 0;
   const int os_lat_model = oversampler ? oversampler->latency_samples() : 0;
@@ -709,7 +708,6 @@ SwapTicket Processor::Impl::make_ticket(std::shared_ptr<const Model> target, Var
   const std::uint64_t made_for = p.generation.load();
   const int phases = p.os_factor;
   const Variant use = usable_variant(*target, wanted);
-  const Model::Impl& m = *target->impl_;
   // If enough real history already exists to fill the entire receptive field, skip the redundant silence prewarm.
   const bool need_prewarm = p.history_pos.load(std::memory_order_acquire) < static_cast<std::uint64_t>(a2_receptive_field());
   auto slot = std::make_unique<Slot>();
@@ -717,7 +715,7 @@ SwapTicket Processor::Impl::make_ticket(std::shared_ptr<const Model> target, Var
   slot->variant = use;
   slot->num_engines = phases;
   for (int i = 0; i < phases; ++i)
-    slot->engines[static_cast<std::size_t>(i)] = make_engine(m.packed_full, m.packed_lite, use, p.engine_block, need_prewarm);
+    slot->engines[static_cast<std::size_t>(i)] = Impl::make_engine(*target, use, p.engine_block, need_prewarm);
   slot->generation = made_for;
   slot->owner = this;
 
@@ -874,8 +872,7 @@ void Processor::set_adaptive(const AdaptiveConfig& config)
   validate_adaptive(config);
   if (config.enabled)
   {
-    const Model::Impl& m = *p.control_model->impl_;
-    p.cost_ratio = measure_cost_ratio(m.packed_full, m.packed_lite);
+    p.cost_ratio = Impl::measure_cost_ratio(*p.control_model);
   }
   p.adaptive = config;
   p.ema_tau_ns.store(config.smoothing_ms * 1e6, std::memory_order_relaxed);

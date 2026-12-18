@@ -16,6 +16,8 @@
 #include <string>
 #include <vector>
 
+#include "linear_engine.h"
+
 namespace namturbo
 {
 constexpr int kLayers = 23;
@@ -63,9 +65,12 @@ struct A2Metadata
 };
 
 // Both sizes of a model file: a slimmable file has both, a plain file has the one it contains.
+// Also supports Gateway v1.1+ Linear (.nam IR/FIR) and Sequential (composite chain) models.
 struct A2File
 {
-  std::optional<A2Weights> lite, full; // 3 channels, 8 channels
+  std::optional<A2Weights> lite, full; // 3 channels, 8 channels (for WaveNet / SlimmableContainer)
+  std::optional<LinearWeights> linear; // for Linear architecture
+  std::vector<A2File> stages;          // non-empty for Sequential architecture
   A2Metadata meta;
 };
 
