@@ -4,11 +4,10 @@ Runtime for Neural Amp Modeler (NAM) A2 models on x86-64 CPUs with AVX2 and FMA.
 
 ## Overview
 
-namturbo executes NAM A2 models (A2-Full and A2-Lite) in real time. Inference is 2.4x to 7x faster than the NAM Core A2 fast path on the
-tested CPUs (see [Results](#results)). The library is written in C++20, has no external dependencies at run time, and is built with CMake.
+namturbo executes NAM A2 models (A2-Full and A2-Lite), `Linear` (FIR / IR) models, and composite `Sequential` chains — in mono or multichannel (up to 8 channels, including `1->2` mono-to-stereo and `2->2` stereo-to-stereo) — in real time. Inference is 2.4x to 7x faster than the NAM Core A2 fast path on mono A2, 1.7x to 3.1x faster on `Linear` direct/FFT convolution, 3.8x to 4.2x faster on `Sequential` amp+cab chains, and up to 16.9x faster on multichannel A2-Lite (see [Results](#results)). The library is written in C++20, has no external dependencies at run time, and is built with CMake.
 
-The interface consists of `Model` (immutable weights loaded from a `.nam` file) and `Processor` (state and engine for one mono stream).
-`Processor::process` is real-time safe.
+The interface consists of `Model` (immutable weights loaded from a `.nam` file) and `Processor` (state and engine for one mono or multichannel stream).
+`Processor::process` and `Processor::process_multi` are real-time safe.
 
 ### Reference plugin: NAM Evo
 
@@ -17,6 +16,9 @@ The interface consists of `Model` (immutable weights loaded from a `.nam` file) 
 ## Features
 
 - A2-Full (8 channels) and A2-Lite (3 channels), from plain or slimmable model files.
+- `Linear` (FIR / impulse response) `.nam` models: direct AVX2/FMA FIR for short kernels (`<= 512` taps) and zero-latency Uniformly Partitioned FFT Overlap-Save for long IRs (`> 512` taps), with zero external dependencies.
+- `Sequential` composite `.nam` chains (e.g. `A2 Amp -> Linear Stereo Cab IR`) with automatic chain prewarming and slimmable `Full`/`Lite` switching.
+- Native multichannel models (`1->2`, `2->2`, `2->1`, up to 8 input/output channels) via `Processor::process_multi` and `ModelInfo::in_channels` / `out_channels`, with full per-channel resampling, oversampling, and click-free swaps.
 - Float and double buffers. Block sizes from 1 sample. The output does not depend on the block partitioning.
 - Built-in sample-rate conversion (polyphase FIR and hybrid half-band cascades, two quality settings) for host rates other than the model
   rate, plus optional 2x and 4x phase-interleaved oversampling around the network. The latency is reported in samples.
@@ -42,6 +44,7 @@ The interface consists of `Model` (immutable weights loaded from a `.nam` file) 
   phases.
 - **Resampler.** Rational polyphase filters evaluate only the retained output samples, with AVX2 dot products. Both stages share one design
   grid, so that the total delay is an integer number of host samples.
+- **Linear & Sequential engines.** Short `Linear` kernels (`<= 512` taps) use AVX2/FMA direct FIR over a contiguous sliding buffer; longer IRs switch automatically to a zero-latency Uniformly Partitioned FFT (`256`-sample AVX2 direct head + `512`-point radix-2 FFT tail with AVX2 complex FMA accumulation). `Sequential` chains pre-allocate intermediate channel buffers in `reset()` and chain-prewarm across stages for exact parity with NAM Core.
 - **Audio thread.** Swaps are prepared on a control thread and published with a single atomic exchange. Retired engines are freed by
   `Processor::service`.
 
@@ -70,6 +73,18 @@ Speed-up over the NAM Core A2 fast path, 48 kHz, model `test-amp-and-cab.nam`, m
 | Intel Core Ultra 5 245K, MSVC 19.44 | 5.4x | 5.8x | 6.4x | 6.5x |
 
 <!-- results:end -->
+
+**Linear, Sequential & Multichannel (v1.3.0).** Head-to-head against `NeuralAmpModelerCore` (compiled with `/O2 /arch:AVX2` + `NAM_ENABLE_A2_FAST`, 48 kHz, MSVC 19.44, Windows 11; full table in [docs/RESULTS.md](docs/RESULTS.md)):
+
+| Case | Buf 64 (`namturbo` vs Core) | Buf 256 (`namturbo` vs Core) | Max Diff vs Core |
+|---|---:|---:|---:|
+| Linear 256-tap Direct (`1->1`, `1->2`) | **1.7x faster** (`1.06` / `2.08` us) | **1.8x faster** (`3.94` / `7.76` us) | `1.69e-08` |
+| Linear 2048–4096-tap FFT (`1->1`, `1->2`) | **2.4x–3.0x faster** (`3.92`–`8.05` us) | **2.5x–3.1x faster** (`15.4`–`31.6` us) | `4.55e-08` |
+| Linear 48000-tap 1s Reverb FFT (`1->2`) | **2.1x faster** (`20.9` us, 1.5% CPU) | **2.5x faster** (`76.5` us, 1.4% CPU) | `6.69e-08` |
+| Multichannel A2-Full (`1->2`, `2->2`) | **4.8x–5.1x faster** (`25.5` / `27.3` us) | **4.4x–4.6x faster** (`98.1` / `105.0` us) | `7.45e-09` |
+| Multichannel A2-Lite (`1->2`, `2->2`) | **15.2x–16.0x faster** (`5.52` / `5.87` us) | **16.3x–16.9x faster** (`17.7` / `18.7` us) | `7.45e-09` |
+| Sequential: A2-Full + 2048 Stereo IR (`1->2`) | **4.2x faster** (`33.5` us, 2.5% CPU) | **4.1x faster** (`129.9` us, 2.4% CPU) | `6.00e-09` |
+| Sequential: A2-Lite + 2048 Stereo IR (`1->2`) | **3.8x faster** (`12.8` us, 1.0% CPU) | **3.9x faster** (`48.6` us, 0.9% CPU) | `2.97e-09` |
 
 **Oversampling.** Because the 1x engine uses a fraction of the time of NAM Core, that headroom, for instance, can be spent on phase-interleaved oversampling
 to suppress nonlinear aliasing on high-gain amplifiers and distortion pedals without exceeding the cost of NAM Core at 1x. At 48 kHz with
@@ -134,7 +149,7 @@ Threading, latency, swaps, monitoring and stereo: [docs/integration-guide.md](do
 | Processor | x86-64 with AVX2 and FMA (Intel Haswell or newer, AMD Excavator or Zen and newer) |
 | Compiler | C++20: MSVC (Visual Studio 2022), clang-cl, GCC 13 or Clang 18 |
 | Build system | CMake 3.16 or newer |
-| Models | NAM A2 models (A2-Full, A2-Lite), plain or slimmable. Other architectures are not supported. |
+| Models | NAM A2 models (A2-Full, A2-Lite; plain or slimmable), `Linear` (FIR / IR), and `Sequential` chains (mono or multichannel up to 8 channels). Legacy A1 / LSTM / ConvNet architectures are not supported. |
 
 ### Test results
 
@@ -160,9 +175,9 @@ See [docs/accuracy.md](docs/accuracy.md).
 
 ## Limitations
 
-- A2 models only.
+- A2, `Linear`, and `Sequential` models only (legacy A1 / LSTM / ConvNet architectures are rejected with `ErrorCode::NotA2`).
 - x86-64 with AVX2 and FMA only.
-- One processor handles one mono stream. A stereo signal uses two processors, which can share one `Model`.
+- Mono models (`1->1`) use `Processor::process` (or two processors sharing one `Model` for dual-mono stereo); native multichannel models (`1->2`, `2->2`, `2->1`, up to 8 channels) use `Processor::process_multi`.
 - A2-Lite has the level of A2-Full but a different waveform: for the model of this repository the error of A2-Lite against A2-Full is -12 dB
   to -17 dB (see [docs/accuracy.md](docs/accuracy.md)). Automatic switching to A2-Lite is disabled by default.
 - The sample-rate converter and oversampler are linear-phase. Sample-rate conversion delay is 2.6 ms to 2.8 ms (`Standard`) or about 1 ms

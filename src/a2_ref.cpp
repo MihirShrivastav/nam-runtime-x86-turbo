@@ -42,6 +42,9 @@ public:
     head_hist_.assign(size_t(head_mask_ + 1) * C_, T(0));
   }
 
+  int in_channels() const override { return w_.in_channels; }
+  int out_channels() const override { return w_.out_channels; }
+
   void reset(int max_block) override
   {
     if (max_block < 1 || max_block > kMaxEngineBlock)
@@ -54,32 +57,62 @@ public:
 
     std::vector<float> zeros(static_cast<size_t>(max_block), 0.0f);
     std::vector<float> sink(static_cast<size_t>(max_block));
+    const float* in_ptrs[kMaxIoChannels] = {};
+    float* out_ptrs[kMaxIoChannels] = {};
+    for (int c = 0; c < w_.in_channels; ++c)
+      in_ptrs[c] = zeros.data();
+    for (int c = 0; c < w_.out_channels; ++c)
+      out_ptrs[c] = sink.data();
     for (int left = a2_receptive_field(); left > 0;)
     {
       const int n = std::min(left, max_block);
-      process(zeros.data(), sink.data(), n);
+      process_multi(in_ptrs, out_ptrs, n);
       left -= n;
     }
   }
 
   void process(const float* in, float* out, int n) override
   {
+    if (w_.in_channels != 1 || w_.out_channels != 1)
+      throw std::invalid_argument("A2Ref::process: mono process() requires a 1->1 model");
+    const float* in_ptrs[1] = {in};
+    float* out_ptrs[1] = {out};
+    process_multi(in_ptrs, out_ptrs, n);
+  }
+
+  void process_multi(const float* const* in, float* const* out, int n) override
+  {
     if (n < 1 || n > max_block_)
       throw std::invalid_argument("A2Ref::process: n outside 1..max_block (was reset() called?)");
+    T in_frame[kMaxIoChannels] = {};
+    T out_frame[kMaxIoChannels] = {};
     for (int t = 0; t < n; ++t)
-      out[t] = static_cast<float>(step(static_cast<T>(in[t])));
+    {
+      for (int ic = 0; ic < w_.in_channels; ++ic)
+        in_frame[ic] = static_cast<T>(in[ic][t]);
+      step(in_frame, out_frame);
+      for (int oc = 0; oc < w_.out_channels; ++oc)
+        out[oc][t] = static_cast<float>(out_frame[oc]);
+    }
   }
 
   int prewarm_samples() const override { return a2_receptive_field(); }
 
 private:
-  T step(T in)
+  void step(const T* in, T* out)
   {
     const int C = C_;
+    const int in_ch = w_.in_channels;
+    const int out_ch = w_.out_channels;
     const T slope = static_cast<T>(0.01f);
     T x[8], a[8], head_sum[8] = {};
     for (int c = 0; c < C; ++c)
-      x[c] = static_cast<T>(w_.rechannel[c]) * in;
+    {
+      T v = T(0);
+      for (int ic = 0; ic < in_ch; ++ic)
+        v += static_cast<T>(w_.rechannel[ic][c]) * in[ic];
+      x[c] = v;
+    }
 
     for (int l = 0; l < kLayers; ++l)
     {
@@ -90,7 +123,9 @@ private:
 
       for (int o = 0; o < C; ++o)
       {
-        T z = static_cast<T>(L.conv_b[o]) + static_cast<T>(L.mixin[o]) * in;
+        T z = static_cast<T>(L.conv_b[o]);
+        for (int ic = 0; ic < in_ch; ++ic)
+          z += static_cast<T>(L.mixin[ic][o]) * in[ic];
         for (int k = 0; k < L.k; ++k)
         {
           const T* h = ring + size_t((pos_ - uint32_t((L.k - 1 - k) * L.d)) & mask) * C;
@@ -111,15 +146,18 @@ private:
     }
 
     std::memcpy(head_hist_.data() + size_t(pos_ & head_mask_) * C, head_sum, size_t(C) * sizeof(T));
-    T y = static_cast<T>(w_.head_b);
-    for (int k = 0; k < kHeadK; ++k)
+    for (int oc = 0; oc < out_ch; ++oc)
     {
-      const T* h = head_hist_.data() + size_t((pos_ - uint32_t(kHeadK - 1 - k)) & head_mask_) * C;
-      for (int j = 0; j < C; ++j)
-        y += static_cast<T>(w_.head_w[k][j]) * h[j];
+      T y = static_cast<T>(w_.head_b[oc]);
+      for (int k = 0; k < kHeadK; ++k)
+      {
+        const T* h = head_hist_.data() + size_t((pos_ - uint32_t(kHeadK - 1 - k)) & head_mask_) * C;
+        for (int j = 0; j < C; ++j)
+          y += static_cast<T>(w_.head_w[oc][k][j]) * h[j];
+      }
+      out[oc] = static_cast<T>(w_.head_scale) * y;
     }
     ++pos_;
-    return static_cast<T>(w_.head_scale) * y;
   }
 
   A2Weights w_;

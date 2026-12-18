@@ -348,15 +348,17 @@ static void pathological_models_do_not_crash()
     CHECK(ok);
   };
   const float nan = std::nanf(""), big = 1e30f;
-  with("all weights NaN", [&](A2Weights& w) { for (auto& L : w.layers) { std::fill(L.conv.begin(), L.conv.end(), nan); } w.head_b = nan; },
+  with("all weights NaN", [&](A2Weights& w) { for (auto& L : w.layers) { std::fill(L.conv.begin(), L.conv.end(), nan); } w.head_b[0] = nan; },
        [](const std::vector<float>& o) { return !o.empty(); }); // must simply return
   with("conv weights 1e30 (overflow)", [&](A2Weights& w) { for (auto& L : w.layers) std::fill(L.conv.begin(), L.conv.end(), big); },
        [](const std::vector<float>& o) { return !o.empty(); });
   with("all weights zero: constant output", [](A2Weights& w) {
-         w.rechannel.fill(0); for (auto& L : w.layers) { std::fill(L.conv.begin(), L.conv.end(), 0.0f); L.conv_b.fill(0); L.mixin.fill(0); L.l1x1.fill(0); L.l1x1_b.fill(0); }
-         for (auto& h : w.head_w)
-           h.fill(0);
-         w.head_b = 0.25f;
+         for (auto& r : w.rechannel) r.fill(0);
+         for (auto& L : w.layers) { std::fill(L.conv.begin(), L.conv.end(), 0.0f); L.conv_b.fill(0); for (auto& m : L.mixin) m.fill(0); L.l1x1.fill(0); L.l1x1_b.fill(0); }
+         for (auto& oc : w.head_w)
+           for (auto& h : oc)
+             h.fill(0);
+         w.head_b[0] = 0.25f;
          w.head_scale = 2.0f;
        },
        [](const std::vector<float>& o) {

@@ -3,8 +3,10 @@
 #include <cmath>
 #include <limits>
 
+#include "a2_avx2.h"
 #include "model_impl.h"
 #include "namturbo/error.h"
+#include "sequential_engine.h"
 
 namespace namturbo
 {
@@ -21,24 +23,105 @@ std::shared_ptr<const Model> Model::load(const std::filesystem::path& file)
   return load(text.data(), text.size());
 }
 
-std::shared_ptr<const Model> Model::load(const void* data, std::size_t size)
+std::shared_ptr<const Model::Impl> Model::Impl::build(const A2File& parsed)
 {
-  if (!data && size != 0)
-    throw Error(ErrorCode::InvalidArgument, "the model data pointer is null");
-  A2File parsed = parse_a2_file(data, size);
-
-  auto impl = std::make_unique<Impl>();
-  if (parsed.lite)
-    impl->packed_lite = pack_a2_lite(*parsed.lite);
-  if (parsed.full)
-    impl->packed_full = pack_a2_full(*parsed.full);
+  auto impl = std::make_shared<Model::Impl>();
   impl->info.sample_rate = parsed.meta.sample_rate;
   impl->info.sample_rate_stated = parsed.meta.sample_rate_stated;
   impl->info.loudness_db = parsed.meta.loudness_db;
   impl->info.input_level_dbu = parsed.meta.input_level_dbu;
   impl->info.output_level_dbu = parsed.meta.output_level_dbu;
-  impl->info.has_lite = impl->packed_lite != nullptr;
-  impl->info.has_full = impl->packed_full != nullptr;
+  impl->info.in_channels = parsed.in_channels();
+  impl->info.out_channels = parsed.out_channels();
+
+  if (!parsed.stages.empty())
+  {
+    impl->kind = ModelKind::Sequential;
+    impl->stages.reserve(parsed.stages.size());
+    bool any_a2 = false;
+    bool all_have_lite = true;
+    bool all_have_full = true;
+    for (const auto& st : parsed.stages)
+    {
+      auto child = Model::Impl::build(st);
+      if (child->kind != ModelKind::Linear)
+        any_a2 = true;
+      all_have_lite = all_have_lite && child->info.has_lite;
+      all_have_full = all_have_full && child->info.has_full;
+      impl->stages.push_back(std::move(child));
+    }
+    if (!any_a2)
+    {
+      impl->info.has_lite = true;
+      impl->info.has_full = true;
+    }
+    else if (!all_have_lite && !all_have_full)
+    {
+      impl->info.has_full = true;
+      impl->info.has_lite = false;
+    }
+    else
+    {
+      impl->info.has_lite = all_have_lite;
+      impl->info.has_full = all_have_full;
+    }
+  }
+  else if (parsed.linear)
+  {
+    impl->kind = ModelKind::Linear;
+    impl->linear = std::make_shared<LinearWeights>(*parsed.linear);
+    impl->info.has_lite = true;
+    impl->info.has_full = true;
+  }
+  else
+  {
+    impl->kind = ModelKind::A2;
+    if (parsed.lite)
+      impl->packed_lite = pack_a2_lite(*parsed.lite);
+    if (parsed.full)
+      impl->packed_full = pack_a2_full(*parsed.full);
+    impl->info.has_lite = impl->packed_lite != nullptr;
+    impl->info.has_full = impl->packed_full != nullptr;
+  }
+  return impl;
+}
+
+std::unique_ptr<A2Engine> Model::Impl::make_engine_raw(Variant variant) const
+{
+  if (kind == ModelKind::Linear)
+    return make_linear_engine(linear);
+  if (kind == ModelKind::Sequential)
+  {
+    std::vector<std::unique_ptr<A2Engine>> stage_engines;
+    stage_engines.reserve(stages.size());
+    for (const auto& child : stages)
+      stage_engines.push_back(child->make_engine_raw(variant));
+    return make_sequential_engine(std::move(stage_engines));
+  }
+  const bool use_full = (variant == Variant::Full) ? (packed_full != nullptr) : (packed_lite == nullptr);
+  return use_full ? make_a2_avx2_packed(packed_full) : make_a2_lite_avx2_packed(packed_lite);
+}
+
+bool Model::Impl::has_slimmable_a2() const noexcept
+{
+  if (kind == ModelKind::A2)
+    return packed_full && packed_lite;
+  if (kind == ModelKind::Sequential)
+  {
+    for (const auto& child : stages)
+      if (child->has_slimmable_a2())
+        return true;
+  }
+  return false;
+}
+
+std::shared_ptr<const Model> Model::load(const void* data, std::size_t size)
+{
+  if (!data && size != 0)
+    throw Error(ErrorCode::InvalidArgument, "the model data pointer is null");
+  A2File parsed = parse_a2_file(data, size);
+  auto built = Model::Impl::build(parsed);
+  auto impl = std::make_unique<Impl>(*built);
   return std::shared_ptr<const Model>(new Model(std::move(impl)));
 }
 

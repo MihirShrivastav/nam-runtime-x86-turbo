@@ -14,11 +14,13 @@
 #include "a2_avx2.h"
 #include "a2_dispatch.h"
 #include "a2_engine.h"
+#include "linear_engine.h"
 #include "model_impl.h"
 #include "monitor.h"
 #include "namturbo/cpu.h"
 #include "namturbo/error.h"
 #include "resampler.h"
+#include "sequential_engine.h"
 
 namespace namturbo
 {
@@ -87,8 +89,10 @@ struct Processor::Impl
   Slot* retired[kRetireCapacity] = {};
   std::atomic<std::uint32_t> retire_head{0}, retire_tail{0};
 
-  std::unique_ptr<RateConverter> converter; // null if the host rate equals the model rate
-  std::unique_ptr<Oversampler> oversampler; // null if oversampling is Off
+  std::vector<std::unique_ptr<RateConverter>> converters; // size max(in_ch, out_ch) if host rate != model rate, else empty
+  std::vector<std::unique_ptr<Oversampler>> oversamplers; // size max(in_ch, out_ch) if os_factor > 1, else empty
+  int in_ch = 1;
+  int out_ch = 1;
   int os_factor = 1;                        // 1, 2, or 4
   int max_block = 0;                        // largest block at the host rate
   int engine_block = 0;                     // largest block given to an engine at once (at the model rate)
@@ -98,16 +102,13 @@ struct Processor::Impl
   std::atomic<std::uint64_t> generation{0};
   std::atomic<std::uint64_t> completed{0}, dropped{0};
 
-  std::vector<float> in_f, out_f;    // scratch for the double version
-  std::vector<float> model_buf;      // the signal at the model rate (with a converter)
-  std::vector<float> scratch_in, scratch_out; // engine_block each: for the second engine during a fade and for replays
-  std::array<std::vector<float>, kMaxPhases> phase_in, phase_out; // engine_block each when os_factor > 1
+  std::array<std::vector<float>, kMaxIoChannels> in_f, out_f;               // scratch for the double version
+  std::array<std::vector<float>, kMaxIoChannels> model_in_buf, model_out_buf; // signal at the model rate (with converters)
+  std::array<std::vector<float>, kMaxIoChannels> scratch_in, scratch_out;   // engine_block each: fade & replay scratch
+  std::array<std::array<std::vector<float>, kMaxIoChannels>, kMaxPhases> phase_in, phase_out; // engine_block each when os_factor > 1
 
-  // The engine input of the last kHistoryCapacity samples per phase, as rings. The audio thread writes them while a control
-  // thread may read them (a reader checks afterwards that the part it read was not overwritten), so the elements are relaxed
-  // atomics: plain reads of memory that is being written would be a data race. On x86 a relaxed atomic float load or store is
-  // an ordinary move.
-  std::array<std::vector<std::atomic<float>>, kMaxPhases> history;
+  // The engine input of the last kHistoryCapacity samples per phase & input channel, as rings.
+  std::array<std::array<std::vector<std::atomic<float>>, kMaxIoChannels>, kMaxPhases> history;
   std::atomic<std::uint64_t> history_pos{0}; // number of samples ever written; one release store per block
 
   std::vector<float> fade_table;
@@ -135,6 +136,63 @@ struct Processor::Impl
 
   // ---- control thread ---------------------------------------------------------------------------------------------------------
 
+  static std::unique_ptr<A2Engine> make_engine(const Model& model, Variant variant, int engine_block, bool prewarm = true)
+  {
+    try
+    {
+      std::unique_ptr<A2Engine> engine = model.impl_->make_engine_raw(variant);
+      engine->reset(engine_block, prewarm);
+      return engine;
+    }
+    catch (const std::invalid_argument& e)
+    {
+      throw Error(ErrorCode::InvalidArgument, e.what());
+    }
+    catch (const std::runtime_error& e)
+    {
+      throw Error(ErrorCode::CpuUnsupported, e.what());
+    }
+  }
+
+  static double measure_cost_ratio(const Model& model)
+  {
+    if (!model.info().has_full || !model.info().has_lite || !model.impl_->has_slimmable_a2())
+      return 0.0;
+    try
+    {
+      const int ic = model.info().in_channels;
+      const int oc = model.info().out_channels;
+      auto time_engine = [ic, oc](std::unique_ptr<A2Engine> engine) {
+        engine->reset(64);
+        std::vector<float> in(64), out(64);
+        for (int i = 0; i < 64; ++i)
+          in[static_cast<std::size_t>(i)] = 0.1f * std::sin(0.31f * float(i)) + 0.02f * float((i * 7919) % 13 - 6) / 6.0f;
+        const float* in_ptrs[kMaxIoChannels] = {};
+        float* out_ptrs[kMaxIoChannels] = {};
+        for (int c = 0; c < ic; ++c)
+          in_ptrs[c] = in.data();
+        for (int c = 0; c < oc; ++c)
+          out_ptrs[c] = out.data();
+        double best = 1e300;
+        for (int trial = 0; trial < 7; ++trial)
+        {
+          const auto t0 = std::chrono::steady_clock::now();
+          for (int i = 0; i < 150; ++i)
+            engine->process_multi(in_ptrs, out_ptrs, 64);
+          best = std::min(best, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        }
+        return best;
+      };
+      const double full = time_engine(model.impl_->make_engine_raw(Variant::Full));
+      const double lite = time_engine(model.impl_->make_engine_raw(Variant::Lite));
+      return lite > 0.0 ? full / lite : 0.0;
+    }
+    catch (const std::exception&)
+    {
+      return 0.0;
+    }
+  }
+
   // Frees everything that belongs to swaps. Not while process() runs.
   void discard_swaps()
   {
@@ -157,11 +215,11 @@ struct Processor::Impl
     }
   }
 
-  // Copies samples [from, to) of history[phase] into out (to - from at most kHistoryCapacity). Returns false if the audio thread
+  // Copies samples [from, to) of history[phase][ch] into out (to - from at most kHistoryCapacity). Returns false if the audio thread
   // may have overwritten some of them while they were being copied.
-  bool copy_history(int phase, std::uint64_t from, std::uint64_t to, float* out) const
+  bool copy_history(int phase, int ch, std::uint64_t from, std::uint64_t to, float* out) const
   {
-    const auto& ring = history[static_cast<std::size_t>(phase)];
+    const auto& ring = history[static_cast<std::size_t>(phase)][static_cast<std::size_t>(ch)];
     const std::size_t n = static_cast<std::size_t>(to - from);
     const std::size_t start = static_cast<std::size_t>(from & (kHistoryCapacity - 1));
     const std::size_t first = std::min(n, kHistoryCapacity - start);
@@ -173,13 +231,19 @@ struct Processor::Impl
     return history_pos.load(std::memory_order_relaxed) - from <= kHistoryCapacity;
   }
 
-  // Gives an engine `n` samples as input and throws the output away (only its state matters).
-  void feed(A2Engine& engine, const float* x, std::size_t n, float* sink) const
+  // Gives an engine `n` multichannel samples as input and throws the output away (only its state matters).
+  void feed(A2Engine& engine, const std::array<std::vector<float>, kMaxIoChannels>& xs, std::size_t n, float* sink) const
   {
+    const float* in_ptrs[kMaxIoChannels] = {};
+    float* out_ptrs[kMaxIoChannels] = {};
+    for (int oc = 0; oc < out_ch; ++oc)
+      out_ptrs[oc] = sink;
     for (std::size_t done = 0; done < n;)
     {
       const int k = static_cast<int>(std::min<std::size_t>(n - done, static_cast<std::size_t>(engine_block)));
-      engine.process(x + done, sink, k);
+      for (int ic = 0; ic < in_ch; ++ic)
+        in_ptrs[ic] = xs[static_cast<std::size_t>(ic)].data() + done;
+      engine.process_multi(in_ptrs, out_ptrs, k);
       done += static_cast<std::size_t>(k);
     }
   }
@@ -198,7 +262,25 @@ struct Processor::Impl
     retire_head.store(head + 1, std::memory_order_release);
   }
 
-  void record_history(const float* const* xs, int num_phases, int m)
+  void record_history_1x(const float* const* xs, int m)
+  {
+    const std::uint64_t pos = history_pos.load(std::memory_order_relaxed);
+    const std::size_t start = static_cast<std::size_t>(pos & (kHistoryCapacity - 1));
+    const std::size_t count = static_cast<std::size_t>(m);
+    const std::size_t first = std::min(count, kHistoryCapacity - start);
+    for (int ic = 0; ic < in_ch; ++ic)
+    {
+      auto& ring = history[0][static_cast<std::size_t>(ic)];
+      const float* x = xs[ic];
+      for (std::size_t i = 0; i < first; ++i)
+        ring[start + i].store(x[i], std::memory_order_relaxed);
+      for (std::size_t i = first; i < count; ++i)
+        ring[i - first].store(x[i], std::memory_order_relaxed);
+    }
+    history_pos.store(pos + static_cast<std::uint64_t>(m), std::memory_order_release);
+  }
+
+  void record_history_os(int num_phases, int m)
   {
     const std::uint64_t pos = history_pos.load(std::memory_order_relaxed);
     const std::size_t start = static_cast<std::size_t>(pos & (kHistoryCapacity - 1));
@@ -206,12 +288,15 @@ struct Processor::Impl
     const std::size_t first = std::min(count, kHistoryCapacity - start);
     for (int p = 0; p < num_phases; ++p)
     {
-      auto& ring = history[static_cast<std::size_t>(p)];
-      const float* x = xs[p];
-      for (std::size_t i = 0; i < first; ++i)
-        ring[start + i].store(x[i], std::memory_order_relaxed);
-      for (std::size_t i = first; i < count; ++i)
-        ring[i - first].store(x[i], std::memory_order_relaxed);
+      for (int ic = 0; ic < in_ch; ++ic)
+      {
+        auto& ring = history[static_cast<std::size_t>(p)][static_cast<std::size_t>(ic)];
+        const float* x = phase_in[static_cast<std::size_t>(p)][static_cast<std::size_t>(ic)].data();
+        for (std::size_t i = 0; i < first; ++i)
+          ring[start + i].store(x[i], std::memory_order_relaxed);
+        for (std::size_t i = first; i < count; ++i)
+          ring[i - first].store(x[i], std::memory_order_relaxed);
+      }
     }
     history_pos.store(pos + static_cast<std::uint64_t>(m), std::memory_order_release);
   }
@@ -248,13 +333,21 @@ struct Processor::Impl
       return;
     }
     // bring the new engine(s) up to the present: the samples that arrived since prepare_swap() stopped replaying
+    const float* in_ptrs[kMaxIoChannels] = {};
+    float* out_ptrs[kMaxIoChannels] = {};
+    for (int ic = 0; ic < in_ch; ++ic)
+      in_ptrs[ic] = scratch_in[static_cast<std::size_t>(ic)].data();
+    for (int oc = 0; oc < out_ch; ++oc)
+      out_ptrs[oc] = scratch_out[static_cast<std::size_t>(oc)].data();
+
     while (s->history_end < pos)
     {
       const std::size_t k = static_cast<std::size_t>(std::min<std::uint64_t>(pos - s->history_end, static_cast<std::uint64_t>(engine_block)));
       for (int p = 0; p < s->num_engines; ++p)
       {
-        copy_history(p, s->history_end, s->history_end + k, scratch_in.data());
-        s->engines[static_cast<std::size_t>(p)]->process(scratch_in.data(), scratch_out.data(), static_cast<int>(k));
+        for (int ic = 0; ic < in_ch; ++ic)
+          copy_history(p, ic, s->history_end, s->history_end + k, scratch_in[static_cast<std::size_t>(ic)].data());
+        s->engines[static_cast<std::size_t>(p)]->process_multi(in_ptrs, out_ptrs, static_cast<int>(k));
       }
       s->history_end += k;
     }
@@ -268,26 +361,46 @@ struct Processor::Impl
     fade_pos = 0;
   }
 
-  // Runs the engine(s) on m model-rate samples (1x path). x and y may be the same buffer.
-  void process_model_1x(const float* x, float* y, int m)
+  // Runs the engine(s) on m model-rate multichannel samples (1x path). x and y may alias.
+  void process_model_1x(const float* const* x, float* const* y, int m)
   {
+    const float* xs[kMaxIoChannels] = {};
+    float* ys[kMaxIoChannels] = {};
+    const float* sin_ptrs[kMaxIoChannels] = {};
+    float* sout_ptrs[kMaxIoChannels] = {};
+    for (int ic = 0; ic < in_ch; ++ic)
+      sin_ptrs[ic] = scratch_in[static_cast<std::size_t>(ic)].data();
+    for (int oc = 0; oc < out_ch; ++oc)
+      sout_ptrs[oc] = scratch_out[static_cast<std::size_t>(oc)].data();
+
     for (int done = 0; done < m;)
     {
       const int k = std::min(m - done, engine_block);
-      const float* xs = x + done;
-      float* ys = y + done;
+      for (int ic = 0; ic < in_ch; ++ic)
+        xs[ic] = x[ic] + done;
+      for (int oc = 0; oc < out_ch; ++oc)
+        ys[oc] = y[oc] + done;
+
       if (!incoming)
-        active->engines[0]->process(xs, ys, k);
+      {
+        active->engines[0]->process_multi(xs, ys, k);
+      }
       else
       {
-        std::memcpy(scratch_in.data(), xs, static_cast<std::size_t>(k) * sizeof(float)); // the first engine may overwrite xs
-        active->engines[0]->process(xs, ys, k);
-        incoming->engines[0]->process(scratch_in.data(), scratch_out.data(), k);
-        for (int i = 0; i < k; ++i)
+        for (int ic = 0; ic < in_ch; ++ic)
+          std::memcpy(scratch_in[static_cast<std::size_t>(ic)].data(), xs[ic], static_cast<std::size_t>(k) * sizeof(float));
+        active->engines[0]->process_multi(xs, ys, k);
+        incoming->engines[0]->process_multi(sin_ptrs, sout_ptrs, k);
+        for (int oc = 0; oc < out_ch; ++oc)
         {
-          const int index = fade_pos + i;
-          const float g = index < fade_len ? fade_table[static_cast<std::size_t>(index)] : 1.0f;
-          ys[i] = (1.0f - g) * ys[i] + g * scratch_out[static_cast<std::size_t>(i)];
+          float* yo = ys[oc];
+          const float* so = sout_ptrs[oc];
+          for (int i = 0; i < k; ++i)
+          {
+            const int index = fade_pos + i;
+            const float g = index < fade_len ? fade_table[static_cast<std::size_t>(index)] : 1.0f;
+            yo[i] = (1.0f - g) * yo[i] + g * so[i];
+          }
         }
         fade_pos += k;
         if (fade_pos >= fade_len)
@@ -302,44 +415,63 @@ struct Processor::Impl
     }
   }
 
-  // Runs the oversampled (2x or 4x) phase-interleaved engines on m model-rate samples. x and y may be the same buffer.
-  void process_model_os(const float* x, float* y, int m)
+  // Runs the oversampled (2x or 4x) phase-interleaved engines on m model-rate multichannel samples. x and y may alias.
+  void process_model_os(const float* const* x, float* const* y, int m)
   {
-    float* pin[kMaxPhases] = {};
-    float* pout[kMaxPhases] = {};
-    const float* pin_const[kMaxPhases] = {};
-    const float* pout_const[kMaxPhases] = {};
-    for (int p = 0; p < os_factor; ++p)
-    {
-      pin[p] = phase_in[static_cast<std::size_t>(p)].data();
-      pout[p] = phase_out[static_cast<std::size_t>(p)].data();
-      pin_const[p] = pin[p];
-      pout_const[p] = pout[p];
-    }
+    float* sout_ptrs[kMaxIoChannels] = {};
+    for (int oc = 0; oc < out_ch; ++oc)
+      sout_ptrs[oc] = scratch_out[static_cast<std::size_t>(oc)].data();
+
     for (int done = 0; done < m;)
     {
       const int k = std::min(m - done, engine_block);
-      oversampler->upsample(x + done, k, pin);
+      for (int ic = 0; ic < in_ch; ++ic)
+      {
+        float* pin_phases[kMaxPhases] = {};
+        for (int p = 0; p < os_factor; ++p)
+          pin_phases[p] = phase_in[static_cast<std::size_t>(p)][static_cast<std::size_t>(ic)].data();
+        oversamplers[static_cast<std::size_t>(ic)]->upsample(x[ic] + done, k, pin_phases);
+      }
+
       if (!incoming)
         try_adopt();
-      record_history(pin_const, os_factor, k);
+      record_history_os(os_factor, k);
+
       if (!incoming)
       {
         for (int p = 0; p < os_factor; ++p)
-          active->engines[static_cast<std::size_t>(p)]->process(pin[p], pout[p], k);
+        {
+          const float* ein[kMaxIoChannels] = {};
+          float* eout[kMaxIoChannels] = {};
+          for (int ic = 0; ic < in_ch; ++ic)
+            ein[ic] = phase_in[static_cast<std::size_t>(p)][static_cast<std::size_t>(ic)].data();
+          for (int oc = 0; oc < out_ch; ++oc)
+            eout[oc] = phase_out[static_cast<std::size_t>(p)][static_cast<std::size_t>(oc)].data();
+          active->engines[static_cast<std::size_t>(p)]->process_multi(ein, eout, k);
+        }
       }
       else
       {
         for (int p = 0; p < os_factor; ++p)
         {
-          active->engines[static_cast<std::size_t>(p)]->process(pin[p], pout[p], k);
-          incoming->engines[static_cast<std::size_t>(p)]->process(pin[p], scratch_out.data(), k);
-          float* ys = pout[p];
-          for (int i = 0; i < k; ++i)
+          const float* ein[kMaxIoChannels] = {};
+          float* eout[kMaxIoChannels] = {};
+          for (int ic = 0; ic < in_ch; ++ic)
+            ein[ic] = phase_in[static_cast<std::size_t>(p)][static_cast<std::size_t>(ic)].data();
+          for (int oc = 0; oc < out_ch; ++oc)
+            eout[oc] = phase_out[static_cast<std::size_t>(p)][static_cast<std::size_t>(oc)].data();
+          active->engines[static_cast<std::size_t>(p)]->process_multi(ein, eout, k);
+          incoming->engines[static_cast<std::size_t>(p)]->process_multi(ein, sout_ptrs, k);
+          for (int oc = 0; oc < out_ch; ++oc)
           {
-            const int index = fade_pos + i;
-            const float g = index < fade_len ? fade_table[static_cast<std::size_t>(index)] : 1.0f;
-            ys[i] = (1.0f - g) * ys[i] + g * scratch_out[static_cast<std::size_t>(i)];
+            float* ys = eout[oc];
+            const float* so = sout_ptrs[oc];
+            for (int i = 0; i < k; ++i)
+            {
+              const int index = fade_pos + i;
+              const float g = index < fade_len ? fade_table[static_cast<std::size_t>(index)] : 1.0f;
+              ys[i] = (1.0f - g) * ys[i] + g * so[i];
+            }
           }
         }
         fade_pos += k;
@@ -351,7 +483,14 @@ struct Processor::Impl
           fading.store(false, std::memory_order_relaxed);
         }
       }
-      oversampler->downsample(pout_const, k, y + done);
+
+      for (int oc = 0; oc < out_ch; ++oc)
+      {
+        const float* pout_phases[kMaxPhases] = {};
+        for (int p = 0; p < os_factor; ++p)
+          pout_phases[p] = phase_out[static_cast<std::size_t>(p)][static_cast<std::size_t>(oc)].data();
+        oversamplers[static_cast<std::size_t>(oc)]->downsample(pout_phases, k, y[oc] + done);
+      }
       done += k;
     }
   }
@@ -364,38 +503,55 @@ struct Processor::Impl
     const double block_ns = ns_per_sample * n;
     if (monitoring)
       monitor.record(static_cast<std::uint64_t>(elapsed_ns), static_cast<std::uint64_t>(block_ns));
-    // exponential average of the load: each call counts in proportion to the time it covers
     const double alpha = 1.0 - std::exp(-block_ns / ema_tau_ns.load(std::memory_order_relaxed));
     const double previous = load_ema.load(std::memory_order_relaxed);
     load_ema.store(previous + alpha * (elapsed_ns / block_ns - previous), std::memory_order_relaxed);
   }
 
-  // Processes n <= max_block samples at the host rate. `in` and `out` can be the same buffer.
-  void run(const float* in, float* out, int n)
+  // Processes n <= max_block multichannel samples at the host rate. `in` and `out` channels may alias.
+  void run_multi(const float* const* in, float* const* out, int n)
   {
-    const float* x = in;
-    float* y = out;
+    const float* x_ptrs[kMaxIoChannels] = {};
+    float* y_ptrs[kMaxIoChannels] = {};
     int m = n;
-    if (converter)
+    if (!converters.empty())
     {
-      m = converter->to_model(in, n, model_buf.data());
-      x = y = model_buf.data();
+      for (int ic = 0; ic < in_ch; ++ic)
+      {
+        m = converters[static_cast<std::size_t>(ic)]->to_model(in[ic], n, model_in_buf[static_cast<std::size_t>(ic)].data());
+        x_ptrs[ic] = model_in_buf[static_cast<std::size_t>(ic)].data();
+      }
+      for (int oc = 0; oc < out_ch; ++oc)
+        y_ptrs[oc] = model_out_buf[static_cast<std::size_t>(oc)].data();
     }
+    else
+    {
+      for (int ic = 0; ic < in_ch; ++ic)
+        x_ptrs[ic] = in[ic];
+      for (int oc = 0; oc < out_ch; ++oc)
+        y_ptrs[oc] = out[oc];
+    }
+
     if (m > 0)
     {
       if (os_factor == 1)
       {
         if (!incoming)
           try_adopt();
-        const float* x0 = x;
-        record_history(&x0, 1, m); // before the engine can overwrite x
-        process_model_1x(x, y, m);
+        record_history_1x(x_ptrs, m); // before the engine can overwrite x
+        process_model_1x(x_ptrs, y_ptrs, m);
       }
       else
-        process_model_os(x, y, m);
+      {
+        process_model_os(x_ptrs, y_ptrs, m);
+      }
     }
-    if (converter)
-      converter->to_host(model_buf.data(), m, out, n);
+
+    if (!converters.empty())
+    {
+      for (int oc = 0; oc < out_ch; ++oc)
+        converters[static_cast<std::size_t>(oc)]->to_host(model_out_buf[static_cast<std::size_t>(oc)].data(), m, out[oc], n);
+    }
   }
 };
 
@@ -405,6 +561,8 @@ Processor::Processor(std::shared_ptr<const Model> model)
   if (!model)
     throw Error(ErrorCode::InvalidArgument, "the model is null");
   impl_->model = std::move(model);
+  impl_->in_ch = impl_->model->info().in_channels;
+  impl_->out_ch = impl_->model->info().out_channels;
   impl_->current_info.store(&impl_->model->info(), std::memory_order_release);
 }
 
@@ -412,26 +570,6 @@ Processor::~Processor() = default;
 
 namespace
 {
-// An engine sharing immutable prepacked weights for `variant`, ready to run blocks of up to `engine_block` samples.
-std::unique_ptr<A2Engine> make_engine(const std::shared_ptr<const PackedA2Full>& full, const std::shared_ptr<const PackedA2Lite>& lite,
-                                      Variant variant, int engine_block, bool prewarm = true)
-{
-  try
-  {
-    std::unique_ptr<A2Engine> engine = (variant == Variant::Full) ? make_a2_avx2_packed(full) : make_a2_lite_avx2_packed(lite);
-    engine->reset(engine_block, prewarm);
-    return engine;
-  }
-  catch (const std::invalid_argument& e)
-  {
-    throw Error(ErrorCode::InvalidArgument, e.what());
-  }
-  catch (const std::runtime_error& e)
-  {
-    throw Error(ErrorCode::CpuUnsupported, e.what());
-  }
-}
-
 // The preferred variant if the model has it, otherwise the other one.
 Variant usable_variant(const Model& model, Variant wanted)
 {
@@ -446,38 +584,6 @@ void validate_adaptive(const AdaptiveConfig& c)
     throw Error(ErrorCode::InvalidArgument, "the adaptive thresholds must satisfy 0 < low_load < high_load");
   if (!(c.smoothing_ms > 0.0) || !(c.down_after_ms >= 0.0) || !(c.up_after_ms >= 0.0))
     throw Error(ErrorCode::InvalidArgument, "smoothing_ms must be positive and the hold times must not be negative");
-}
-
-// How much more A2-Full costs than A2-Lite per sample, measured now on this machine with throw-away engines (a few milliseconds);
-// 0 if the model lacks one of the variants.
-double measure_cost_ratio(const std::shared_ptr<const PackedA2Full>& full_weights, const std::shared_ptr<const PackedA2Lite>& lite_weights)
-{
-  if (!full_weights || !lite_weights)
-    return 0.0;
-  try
-  {
-    auto time_engine = [](std::unique_ptr<A2Engine> engine) {
-      engine->reset(64);
-      std::vector<float> in(64), out(64);
-      for (int i = 0; i < 64; ++i)
-        in[static_cast<std::size_t>(i)] = 0.1f * std::sin(0.31f * float(i)) + 0.02f * float((i * 7919) % 13 - 6) / 6.0f;
-      double best = 1e300;
-      for (int trial = 0; trial < 7; ++trial)
-      {
-        const auto t0 = std::chrono::steady_clock::now();
-        for (int i = 0; i < 150; ++i)
-          engine->process(in.data(), out.data(), 64);
-        best = std::min(best, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-      }
-      return best;
-    };
-    const double full = time_engine(make_a2_avx2_packed(full_weights)), lite = time_engine(make_a2_lite_avx2_packed(lite_weights));
-    return lite > 0.0 ? full / lite : 0.0;
-  }
-  catch (const std::exception&)
-  {
-    return 0.0;
-  }
 }
 } // namespace
 
@@ -504,64 +610,101 @@ void Processor::prepare(const ProcessorConfig& config)
   if (std::fabs(m.info.sample_rate - model_hz) > 1e-3)
     throw Error(ErrorCode::Unsupported, "the sample rate of the model is not a whole number of Hz");
 
+  const int in_ch = m.info.in_channels;
+  const int out_ch = m.info.out_channels;
+  const int max_ch = std::max(in_ch, out_ch);
   const Variant variant = usable_variant(*target_model, config.variant);
 
   // Everything that can fail is done before the state of the processor changes: if prepare() throws, the processor is as it was.
-  std::unique_ptr<RateConverter> converter;
+  std::vector<std::unique_ptr<RateConverter>> converters;
   if (host_hz != model_hz)
-    converter = std::make_unique<RateConverter>(static_cast<int>(host_hz), static_cast<int>(model_hz), config.max_block, config.resampler);
-  const int engine_block = std::min(converter ? converter->max_model_block() : config.max_block, kMaxEngineBlock);
+  {
+    converters.reserve(static_cast<std::size_t>(max_ch));
+    for (int c = 0; c < max_ch; ++c)
+      converters.push_back(std::make_unique<RateConverter>(static_cast<int>(host_hz), static_cast<int>(model_hz), config.max_block, config.resampler));
+  }
+  const int engine_block = std::min(!converters.empty() ? converters[0]->max_model_block() : config.max_block, kMaxEngineBlock);
 
-  std::unique_ptr<Oversampler> oversampler;
+  std::vector<std::unique_ptr<Oversampler>> oversamplers;
   if (os_factor > 1)
-    oversampler = std::make_unique<Oversampler>(os_factor, engine_block, config.resampler);
+  {
+    oversamplers.reserve(static_cast<std::size_t>(max_ch));
+    for (int c = 0; c < max_ch; ++c)
+      oversamplers.push_back(std::make_unique<Oversampler>(os_factor, engine_block, config.resampler));
+  }
 
   auto slot = std::make_unique<Slot>();
   slot->model = target_model;
   slot->variant = variant;
   slot->num_engines = os_factor;
   for (int i = 0; i < os_factor; ++i)
-    slot->engines[static_cast<std::size_t>(i)] = make_engine(m.packed_full, m.packed_lite, variant, engine_block);
+    slot->engines[static_cast<std::size_t>(i)] = Impl::make_engine(*target_model, variant, engine_block);
 
   const int fade_len = static_cast<int>(std::lround(config.swap_fade_ms * 1e-3 * model_hz));
   std::vector<float> fade_table(static_cast<std::size_t>(fade_len));
   for (int i = 0; i < fade_len; ++i)
     fade_table[static_cast<std::size_t>(i)] = static_cast<float>(0.5 * (1.0 - std::cos(3.14159265358979323846 * (i + 0.5) / fade_len)));
-  std::vector<float> in_f(static_cast<std::size_t>(config.max_block)), out_f(static_cast<std::size_t>(config.max_block));
-  std::vector<float> model_buf(converter ? static_cast<std::size_t>(converter->max_model_block()) : 0u);
-  std::vector<float> scratch_in(static_cast<std::size_t>(engine_block)), scratch_out(static_cast<std::size_t>(engine_block));
-  std::array<std::vector<float>, kMaxPhases> phase_in, phase_out;
+
+  std::array<std::vector<float>, kMaxIoChannels> in_f, out_f;
+  std::array<std::vector<float>, kMaxIoChannels> model_in_buf, model_out_buf;
+  std::array<std::vector<float>, kMaxIoChannels> scratch_in, scratch_out;
+  for (int ic = 0; ic < in_ch; ++ic)
+  {
+    in_f[static_cast<std::size_t>(ic)].resize(static_cast<std::size_t>(config.max_block));
+    if (!converters.empty())
+      model_in_buf[static_cast<std::size_t>(ic)].resize(static_cast<std::size_t>(converters[0]->max_model_block()));
+    scratch_in[static_cast<std::size_t>(ic)].resize(static_cast<std::size_t>(engine_block));
+  }
+  for (int oc = 0; oc < out_ch; ++oc)
+  {
+    out_f[static_cast<std::size_t>(oc)].resize(static_cast<std::size_t>(config.max_block));
+    if (!converters.empty())
+      model_out_buf[static_cast<std::size_t>(oc)].resize(static_cast<std::size_t>(converters[0]->max_model_block()));
+    scratch_out[static_cast<std::size_t>(oc)].resize(static_cast<std::size_t>(engine_block));
+  }
+
+  std::array<std::array<std::vector<float>, kMaxIoChannels>, kMaxPhases> phase_in, phase_out;
   if (os_factor > 1)
   {
     for (int i = 0; i < os_factor; ++i)
     {
-      phase_in[static_cast<std::size_t>(i)].resize(static_cast<std::size_t>(engine_block));
-      phase_out[static_cast<std::size_t>(i)].resize(static_cast<std::size_t>(engine_block));
+      for (int ic = 0; ic < in_ch; ++ic)
+        phase_in[static_cast<std::size_t>(i)][static_cast<std::size_t>(ic)].resize(static_cast<std::size_t>(engine_block));
+      for (int oc = 0; oc < out_ch; ++oc)
+        phase_out[static_cast<std::size_t>(i)][static_cast<std::size_t>(oc)].resize(static_cast<std::size_t>(engine_block));
     }
   }
-  std::array<std::vector<std::atomic<float>>, kMaxPhases> history;
+
+  std::array<std::array<std::vector<std::atomic<float>>, kMaxIoChannels>, kMaxPhases> history;
   for (int i = 0; i < os_factor; ++i)
   {
-    history[static_cast<std::size_t>(i)] = std::vector<std::atomic<float>>(kHistoryCapacity);
-    for (auto& h : history[static_cast<std::size_t>(i)])
-      h.store(0.0f, std::memory_order_relaxed);
+    for (int ic = 0; ic < in_ch; ++ic)
+    {
+      auto& ring = history[static_cast<std::size_t>(i)][static_cast<std::size_t>(ic)];
+      ring = std::vector<std::atomic<float>>(kHistoryCapacity);
+      for (auto& h : ring)
+        h.store(0.0f, std::memory_order_relaxed);
+    }
   }
-  const double cost_ratio = config.adaptive.enabled ? measure_cost_ratio(m.packed_full, m.packed_lite) : 0.0;
+  const double cost_ratio = config.adaptive.enabled ? Impl::measure_cost_ratio(*target_model) : 0.0;
 
-  const int rc_lat = converter ? converter->latency_samples() : 0;
-  const int os_lat_model = oversampler ? oversampler->latency_samples() : 0;
+  const int rc_lat = !converters.empty() ? converters[0]->latency_samples() : 0;
+  const int os_lat_model = !oversamplers.empty() ? oversamplers[0]->latency_samples() : 0;
   const int os_lat_host = (os_lat_model == 0) ? 0 : static_cast<int>(std::lround(static_cast<double>(os_lat_model) * host_hz / model_hz));
 
   Impl& p = *impl_;
   p.discard_swaps();
   p.generation.fetch_add(1);
   p.active = std::move(slot);
-  p.converter = std::move(converter);
-  p.oversampler = std::move(oversampler);
+  p.converters = std::move(converters);
+  p.oversamplers = std::move(oversamplers);
+  p.in_ch = in_ch;
+  p.out_ch = out_ch;
   p.os_factor = os_factor;
   p.in_f = std::move(in_f);
   p.out_f = std::move(out_f);
-  p.model_buf = std::move(model_buf);
+  p.model_in_buf = std::move(model_in_buf);
+  p.model_out_buf = std::move(model_out_buf);
   p.scratch_in = std::move(scratch_in);
   p.scratch_out = std::move(scratch_out);
   p.phase_in = std::move(phase_in);
@@ -605,74 +748,130 @@ void Processor::reset()
   p.generation.fetch_add(1); // tickets made before the reset belong to the old history
   for (int i = 0; i < p.os_factor; ++i)
   {
-    for (auto& h : p.history[static_cast<std::size_t>(i)])
-      h.store(0.0f, std::memory_order_relaxed);
+    for (int ic = 0; ic < p.in_ch; ++ic)
+    {
+      for (auto& h : p.history[static_cast<std::size_t>(i)][static_cast<std::size_t>(ic)])
+        h.store(0.0f, std::memory_order_relaxed);
+    }
     p.active->engines[static_cast<std::size_t>(i)]->reset(p.engine_block);
   }
   p.history_pos.store(0);
-  if (p.oversampler)
-    p.oversampler->reset();
-  if (p.converter)
-    p.converter->reset();
+  for (auto& os : p.oversamplers)
+    os->reset();
+  for (auto& conv : p.converters)
+    conv->reset();
 }
 
 void Processor::process(const float* in, float* out, int n) noexcept
 {
   if (n <= 0)
     return;
-  if (!impl_->active)
+  if (!impl_->active || impl_->in_ch != 1 || impl_->out_ch != 1)
   {
     std::fill(out, out + n, 0.0f);
     return;
   }
-  const bool timed = impl_->monitoring || impl_->adaptive_on.load(std::memory_order_relaxed);
-  const auto start = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
-  try
-  {
-    for (int done = 0; done < n;)
-    {
-      const int m = std::min(n - done, impl_->max_block);
-      impl_->run(in + done, out + done, m);
-      done += m;
-    }
-  }
-  catch (...)
-  {
-    std::fill(out, out + n, 0.0f); // not reachable with valid arguments; keeps the function noexcept
-  }
-  if (timed)
-    impl_->record(start, n);
+  const float* in_ptrs[1] = {in};
+  float* out_ptrs[1] = {out};
+  process_multi(in_ptrs, out_ptrs, n);
 }
 
 void Processor::process(const double* in, double* out, int n) noexcept
 {
   if (n <= 0)
     return;
-  if (!impl_->active)
+  if (!impl_->active || impl_->in_ch != 1 || impl_->out_ch != 1)
   {
     std::fill(out, out + n, 0.0);
+    return;
+  }
+  const double* in_ptrs[1] = {in};
+  double* out_ptrs[1] = {out};
+  process_multi(in_ptrs, out_ptrs, n);
+}
+
+void Processor::process_multi(const float* const* in, float* const* out, int n) noexcept
+{
+  if (n <= 0)
+    return;
+  if (!impl_->active)
+  {
+    for (int oc = 0; oc < impl_->out_ch; ++oc)
+      std::fill(out[oc], out[oc] + n, 0.0f);
     return;
   }
   const bool timed = impl_->monitoring || impl_->adaptive_on.load(std::memory_order_relaxed);
   const auto start = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
   try
   {
-    float* fin = impl_->in_f.data();
-    float* fout = impl_->out_f.data();
+    const float* in_slice[kMaxIoChannels] = {};
+    float* out_slice[kMaxIoChannels] = {};
     for (int done = 0; done < n;)
     {
       const int m = std::min(n - done, impl_->max_block);
-      for (int i = 0; i < m; ++i)
-        fin[i] = static_cast<float>(in[done + i]);
-      impl_->run(fin, fout, m);
-      for (int i = 0; i < m; ++i)
-        out[done + i] = static_cast<double>(fout[i]);
+      for (int ic = 0; ic < impl_->in_ch; ++ic)
+        in_slice[ic] = in[ic] + done;
+      for (int oc = 0; oc < impl_->out_ch; ++oc)
+        out_slice[oc] = out[oc] + done;
+      impl_->run_multi(in_slice, out_slice, m);
       done += m;
     }
   }
   catch (...)
   {
-    std::fill(out, out + n, 0.0);
+    for (int oc = 0; oc < impl_->out_ch; ++oc)
+      std::fill(out[oc], out[oc] + n, 0.0f);
+  }
+  if (timed)
+    impl_->record(start, n);
+}
+
+void Processor::process_multi(const double* const* in, double* const* out, int n) noexcept
+{
+  if (n <= 0)
+    return;
+  if (!impl_->active)
+  {
+    for (int oc = 0; oc < impl_->out_ch; ++oc)
+      std::fill(out[oc], out[oc] + n, 0.0);
+    return;
+  }
+  const bool timed = impl_->monitoring || impl_->adaptive_on.load(std::memory_order_relaxed);
+  const auto start = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+  try
+  {
+    const float* fin[kMaxIoChannels] = {};
+    float* fout[kMaxIoChannels] = {};
+    for (int ic = 0; ic < impl_->in_ch; ++ic)
+      fin[ic] = impl_->in_f[static_cast<std::size_t>(ic)].data();
+    for (int oc = 0; oc < impl_->out_ch; ++oc)
+      fout[oc] = impl_->out_f[static_cast<std::size_t>(oc)].data();
+
+    for (int done = 0; done < n;)
+    {
+      const int m = std::min(n - done, impl_->max_block);
+      for (int ic = 0; ic < impl_->in_ch; ++ic)
+      {
+        float* dst = impl_->in_f[static_cast<std::size_t>(ic)].data();
+        const double* src = in[ic] + done;
+        for (int i = 0; i < m; ++i)
+          dst[i] = static_cast<float>(src[i]);
+      }
+      impl_->run_multi(fin, fout, m);
+      for (int oc = 0; oc < impl_->out_ch; ++oc)
+      {
+        const float* src = impl_->out_f[static_cast<std::size_t>(oc)].data();
+        double* dst = out[oc] + done;
+        for (int i = 0; i < m; ++i)
+          dst[i] = static_cast<double>(src[i]);
+      }
+      done += m;
+    }
+  }
+  catch (...)
+  {
+    for (int oc = 0; oc < impl_->out_ch; ++oc)
+      std::fill(out[oc], out[oc] + n, 0.0);
   }
   if (timed)
     impl_->record(start, n);
@@ -705,33 +904,54 @@ SwapTicket Processor::Impl::make_ticket(std::shared_ptr<const Model> target, Var
   if (std::lround(rate) != p.model_hz || std::fabs(rate - std::round(rate)) > 1e-3)
     throw Error(ErrorCode::Unsupported, "the new model was trained at " + std::to_string(rate) + " Hz, not at the " + std::to_string(p.model_hz) +
                                           " Hz of the running model; models of different sample rates cannot be swapped");
+  if (target->info().in_channels != p.in_ch || target->info().out_channels != p.out_ch)
+    throw Error(ErrorCode::Unsupported, "the new model has " + std::to_string(target->info().in_channels) + "->" +
+                                          std::to_string(target->info().out_channels) + " channels, not " +
+                                          std::to_string(p.in_ch) + "->" + std::to_string(p.out_ch));
 
   const std::uint64_t made_for = p.generation.load();
   const int phases = p.os_factor;
   const Variant use = usable_variant(*target, wanted);
-  const Model::Impl& m = *target->impl_;
-  // If enough real history already exists to fill the entire receptive field, skip the redundant silence prewarm.
-  const bool need_prewarm = p.history_pos.load(std::memory_order_acquire) < static_cast<std::uint64_t>(a2_receptive_field());
   auto slot = std::make_unique<Slot>();
   slot->model = target;
   slot->variant = use;
   slot->num_engines = phases;
-  for (int i = 0; i < phases; ++i)
-    slot->engines[static_cast<std::size_t>(i)] = make_engine(m.packed_full, m.packed_lite, use, p.engine_block, need_prewarm);
+  // Build phase 0 first to query exact receptive field for prewarm/replay sizing.
+  std::unique_ptr<A2Engine> probe;
+  int target_rf = 0;
+  bool need_prewarm = true;
+  try
+  {
+    probe = target->impl_->make_engine_raw(use);
+    target_rf = std::min(probe->prewarm_samples(), static_cast<int>(kHistoryCapacity / 2));
+    need_prewarm = p.history_pos.load(std::memory_order_acquire) < static_cast<std::uint64_t>(target_rf);
+    probe->reset(p.engine_block, need_prewarm);
+  }
+  catch (const std::invalid_argument& e)
+  {
+    throw Error(ErrorCode::InvalidArgument, e.what());
+  }
+  catch (const std::runtime_error& e)
+  {
+    throw Error(ErrorCode::CpuUnsupported, e.what());
+  }
+  slot->engines[0] = std::move(probe);
+  for (int i = 1; i < phases; ++i)
+    slot->engines[static_cast<std::size_t>(i)] = Impl::make_engine(*target, use, p.engine_block, need_prewarm);
   slot->generation = made_for;
   slot->owner = this;
 
-  // Replay the recent input for every phase, so that the engine(s) get the state of the running one(s). The audio thread keeps
-  // writing, so a copy is checked after it was made, and made again if the audio thread has overtaken it.
-  const std::uint64_t replay = static_cast<std::uint64_t>(a2_receptive_field() + kReplayExtra);
-  std::array<std::vector<float>, kMaxPhases> local;
+  const std::uint64_t replay = static_cast<std::uint64_t>(target_rf + kReplayExtra);
+  std::array<std::array<std::vector<float>, kMaxIoChannels>, kMaxPhases> local;
   for (int i = 0; i < phases; ++i)
-    local[static_cast<std::size_t>(i)].resize(kHistoryCapacity);
+    for (int ic = 0; ic < p.in_ch; ++ic)
+      local[static_cast<std::size_t>(i)][static_cast<std::size_t>(ic)].resize(kHistoryCapacity);
   std::vector<float> sink(static_cast<std::size_t>(p.engine_block));
   auto copy_all = [&](std::uint64_t from, std::uint64_t to) {
     for (int i = 0; i < phases; ++i)
-      if (!p.copy_history(i, from, to, local[static_cast<std::size_t>(i)].data()))
-        return false;
+      for (int ic = 0; ic < p.in_ch; ++ic)
+        if (!p.copy_history(i, ic, from, to, local[static_cast<std::size_t>(i)][static_cast<std::size_t>(ic)].data()))
+          return false;
     return true;
   };
   std::uint64_t reached = 0;
@@ -743,7 +963,7 @@ SwapTicket Processor::Impl::make_ticket(std::shared_ptr<const Model> target, Var
     if (!copy_all(start, end))
       continue;
     for (int i = 0; i < phases; ++i)
-      p.feed(*slot->engines[static_cast<std::size_t>(i)], local[static_cast<std::size_t>(i)].data(), static_cast<std::size_t>(end - start), sink.data());
+      p.feed(*slot->engines[static_cast<std::size_t>(i)], local[static_cast<std::size_t>(i)], static_cast<std::size_t>(end - start), sink.data());
     reached = end;
     replayed = true;
   }
@@ -757,7 +977,7 @@ SwapTicket Processor::Impl::make_ticket(std::shared_ptr<const Model> target, Var
     if (end - reached > kHistoryCapacity / 2 || !copy_all(reached, end))
       continue;
     for (int i = 0; i < phases; ++i)
-      p.feed(*slot->engines[static_cast<std::size_t>(i)], local[static_cast<std::size_t>(i)].data(), static_cast<std::size_t>(end - reached), sink.data());
+      p.feed(*slot->engines[static_cast<std::size_t>(i)], local[static_cast<std::size_t>(i)], static_cast<std::size_t>(end - reached), sink.data());
     reached = end;
   }
   slot->history_end = reached;
@@ -781,12 +1001,11 @@ bool Processor::Impl::commit_ticket(SwapTicket&& ticket)
     return false;
   std::shared_ptr<const Model> committed = s->model;
   Slot* replaced = p.pending.exchange(ticket.impl_->slot.release(), std::memory_order_acq_rel);
-  delete replaced; // a ticket that the audio thread never took
+  delete replaced;
   control_model = std::move(committed);
-  policy_downgraded = false; // a commit by the program; the policy sets this again for its own
+  policy_downgraded = false;
   return true;
 }
-
 
 void Processor::Impl::run_policy()
 {
@@ -796,14 +1015,13 @@ void Processor::Impl::run_policy()
     return;
   if (pending.load(std::memory_order_acquire) || fading.load(std::memory_order_relaxed))
   {
-    above_since.reset(); // the load of the blocks of a fade says nothing about either variant
+    above_since.reset();
     below_since.reset();
     return;
   }
   const auto now = std::chrono::steady_clock::now();
   const double load = load_ema.load(std::memory_order_relaxed);
   const Variant current = static_cast<Variant>(variant.load(std::memory_order_relaxed));
-  // true if `condition` has held for at least `ms`
   auto held = [&](std::optional<std::chrono::steady_clock::time_point>& since, bool condition, double ms) {
     if (!condition)
     {
@@ -825,17 +1043,15 @@ void Processor::Impl::run_policy()
   else if (policy_downgraded)
   {
     above_since.reset();
-    // the load that A2-Full would cause: the load now, scaled by the measured cost ratio (the share of the conversion, if there is one,
-    // is not scaled by it in reality, so this overestimates and the switch up comes a little late rather than too early)
     if (!held(below_since, load * cost_ratio < adaptive.low_load, adaptive.up_after_ms))
       return;
     target = Variant::Full;
   }
   else
-    return; // the program chose A2-Lite: it stays
+    return;
   SwapTicket ticket = make_ticket(control_model, target);
   if (!commit_ticket(std::move(ticket)))
-    return; // out of date: the next service() tries again
+    return;
   policy_downgraded = (target == Variant::Lite);
   above_since.reset();
   below_since.reset();
@@ -862,7 +1078,6 @@ void Processor::service()
   }
   catch (const Error&)
   {
-    // a switch that could not be prepared is tried again at the next call
   }
 }
 
@@ -873,10 +1088,7 @@ void Processor::set_adaptive(const AdaptiveConfig& config)
     throw Error(ErrorCode::InvalidArgument, "prepare() must be called before set_adaptive()");
   validate_adaptive(config);
   if (config.enabled)
-  {
-    const Model::Impl& m = *p.control_model->impl_;
-    p.cost_ratio = measure_cost_ratio(m.packed_full, m.packed_lite);
-  }
+    p.cost_ratio = Impl::measure_cost_ratio(*p.control_model);
   p.adaptive = config;
   p.ema_tau_ns.store(config.smoothing_ms * 1e6, std::memory_order_relaxed);
   p.above_since.reset();

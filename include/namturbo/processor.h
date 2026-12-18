@@ -122,6 +122,12 @@ public:
   void process(const float* in, float* out, int n) noexcept;
   void process(const double* in, double* out, int n) noexcept;
 
+  // Multichannel processing: `in` has model_info().in_channels pointers and `out` has model_info().out_channels pointers,
+  // each of length n. For mono (1->1) models, equivalent to process(in[0], out[0], n). Safe for in-place (in[c] == out[c]).
+  // Never allocates, locks, throws, or blocks.
+  void process_multi(const float* const* in, float* const* out, int n) noexcept;
+  void process_multi(const double* const* in, double* const* out, int n) noexcept;
+
   // The delay, in samples of the host, that the processor adds to the signal. It is 0 if the host rate equals the rate of the model
   // and oversampling is Off. Otherwise it is the delay of sample-rate conversion and oversampling (exact integer when the host rate
   // is a multiple of the model rate or oversampling is Off; rounded to the nearest host sample otherwise). Fixed after prepare().

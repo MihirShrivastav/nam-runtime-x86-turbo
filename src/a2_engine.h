@@ -5,11 +5,16 @@ namespace namturbo
 {
 // Largest block any engine accepts. Hosts use 32..8192; the cap keeps ring-buffer sizes and memory bounded.
 constexpr int kMaxEngineBlock = 65536;
+// Maximum supported audio input/output channel count per model (mono=1, stereo=2, up to 8).
+constexpr int kMaxIoChannels = 8;
 
 class A2Engine
 {
 public:
   virtual ~A2Engine() = default;
+
+  virtual int in_channels() const { return 1; }
+  virtual int out_channels() const { return 1; }
 
   // Clear all state, then prewarm the way NAM Core does: feed prewarm_samples() frames of silence.
   // max_block is the largest n that process() will be called with, 1..kMaxEngineBlock, otherwise
@@ -27,6 +32,13 @@ public:
   // Mono, 1 <= n <= max_block, otherwise std::invalid_argument (also before the first reset()). `in` and
   // `out` may be the same buffer (in-place) but must not otherwise overlap. Must not allocate or block.
   virtual void process(const float* in, float* out, int n) = 0;
+
+  // Multichannel, 1 <= n <= max_block. `in` has in_channels() pointers, `out` has out_channels() pointers.
+  // Default implementation delegates to mono process() for 1->1 engines.
+  virtual void process_multi(const float* const* in, float* const* out, int n)
+  {
+    process(in[0], out[0], n);
+  }
 
   virtual int prewarm_samples() const = 0;
 };

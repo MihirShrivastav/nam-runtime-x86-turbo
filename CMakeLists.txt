@@ -38,7 +38,7 @@ set(NAMTURBO_TEST_DATA "${CMAKE_CURRENT_LIST_DIR}/tests/data" CACHE PATH "Folder
 # The library
 # ---------------------------------------------------------------------------------------------------------------------
 add_library(namturbo STATIC src/a2_weights.cpp src/a2_ref.cpp src/a2_avx2.cpp src/a2_lite_avx2.cpp src/cpu_features.cpp src/a2_dispatch.cpp
-  src/model.cpp src/processor.cpp src/cpu.cpp src/resampler.cpp)
+  src/linear_engine.cpp src/sequential_engine.cpp src/model.cpp src/processor.cpp src/cpu.cpp src/resampler.cpp)
 add_library(namturbo::namturbo ALIAS namturbo)
 target_compile_features(namturbo PUBLIC cxx_std_20)
 target_include_directories(namturbo PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_LIST_DIR}/include>" "$<INSTALL_INTERFACE:include>"
@@ -58,7 +58,7 @@ endif()
 # clang(-cl) need them. cpu_features.cpp is deliberately NOT given these flags: it must be safe to run on
 # a CPU without AVX2 (callers check it before ever reaching AVX2 code).
 if(NOT MSVC OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-  set_source_files_properties(src/a2_avx2.cpp src/a2_lite_avx2.cpp src/resampler.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+  set_source_files_properties(src/a2_avx2.cpp src/a2_lite_avx2.cpp src/resampler.cpp src/linear_engine.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
 endif()
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -118,6 +118,8 @@ add_test(NAME test_resampler COMMAND test_resampler)
 set_tests_properties(test_resampler PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
 namturbo_test(test_oversampling)
 namturbo_test(test_idle_fastpath)
+namturbo_test(test_sequential_linear)
+namturbo_test(test_multichannel)
 namturbo_test(test_ref_parity)
 namturbo_test(test_avx2_parity)
 namturbo_test(test_avx2_robust)
