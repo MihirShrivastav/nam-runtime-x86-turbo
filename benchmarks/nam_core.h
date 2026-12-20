@@ -12,7 +12,7 @@
 #include "json.hpp"
 
 #include "NAM/dsp.h"
-#include "NAM/wavenet/a2_fast.h"
+#include "NAM/standard/a2/model.h"
 #include "NAM/wavenet/model.h"
 
 namespace namturbo
@@ -58,13 +58,13 @@ inline NamCoreModel make_nam_core_dsp(const std::string& path, double slim, cons
   NamCoreModel m;
   if (model.contains("sample_rate") && !model["sample_rate"].is_null())
     m.sample_rate = model["sample_rate"].get<double>();
-  if (!nam::wavenet::a2_fast::is_a2_shape(cfg, &m.channels))
+  if (!nam::a2::is_a2_shape(cfg, &m.channels))
     m.channels = 0;
   if (which == "fast")
   {
     if (m.channels == 0)
       throw std::runtime_error("model is not A2-shaped, so it has no fast path");
-    m.dsp = nam::wavenet::a2_fast::create_a2_fast_config(cfg, m.sample_rate)->create(std::move(weights), m.sample_rate);
+    m.dsp = nam::a2::create_a2_fast_config(cfg, m.sample_rate)->create(std::move(weights), m.sample_rate);
   }
   else if (which == "generic")
   {

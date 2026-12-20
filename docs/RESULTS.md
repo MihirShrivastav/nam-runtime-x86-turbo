@@ -9,7 +9,7 @@ Processing time of `Processor::process` for one block, at buffer sizes of 64, 12
 `a2-example.nam` (NAM Core example), is listed in the detail tables and gives the same times: the processing time of an A2 model depends on
 its size (A2-Full or A2-Lite), not on its weights.
 
-The baseline is the NAM Core A2 fast path (commit `d3189ed`).
+The baseline is the NAM Core A2 fast path: AMD Ryzen 5 7535HS (MSVC 19.44, 48 kHz) was measured against NAM Core `v0.7.0` (commit `98e6836`); Intel Core Ultra 5 245K and AMD `clang-cl` entries reflect NAM Core `v0.6.0` (commit `d3189ed`).
 
 ## Method
 
@@ -61,7 +61,7 @@ Model: `test-amp-and-cab.nam`.
 | Machine and compiler | 64 | 128 | 256 | 512 |
 |---|---:|---:|---:|---:|
 | AMD Ryzen 5 7535HS, clang-cl 19.1.5 | 2.8x | 2.5x | 2.4x | 2.4x |
-| AMD Ryzen 5 7535HS, MSVC 19.44 | 3.3x | 3.1x | 3.0x | 3.0x |
+| AMD Ryzen 5 7535HS, MSVC 19.44 | 3.5x | 3.2x | 3.2x | 3.2x |
 | Intel Core Ultra 5 245K, MSVC 19.44 | 3.2x | 3.0x | 2.8x | 2.8x |
 
 **A2-Lite** (buffer size in samples)
@@ -69,7 +69,7 @@ Model: `test-amp-and-cab.nam`.
 | Machine and compiler | 64 | 128 | 256 | 512 |
 |---|---:|---:|---:|---:|
 | AMD Ryzen 5 7535HS, clang-cl 19.1.5 | 4.6x | 5.1x | 5.4x | 5.2x |
-| AMD Ryzen 5 7535HS, MSVC 19.44 | 5.5x | 6.3x | 6.6x | 6.6x |
+| AMD Ryzen 5 7535HS, MSVC 19.44 | 5.2x | 5.8x | 6.1x | 6.2x |
 | Intel Core Ultra 5 245K, MSVC 19.44 | 5.4x | 5.8x | 6.4x | 6.5x |
 
 ## Share of the real-time budget used by namturbo
@@ -84,7 +84,7 @@ Load is the time to process a block divided by the duration of the block. 1% mea
 | AMD Ryzen 5 7535HS, clang-cl 19.1.5 | 48 kHz | 1.51% | 1.52% | 1.55% | 1.54% |
 | AMD Ryzen 5 7535HS, clang-cl 19.1.5 | 96 kHz | 1.80% | 1.77% | 1.94% | 1.88% |
 | AMD Ryzen 5 7535HS, MSVC 19.44 | 44.1 kHz | 1.53% | 1.50% | 1.50% | 1.48% |
-| AMD Ryzen 5 7535HS, MSVC 19.44 | 48 kHz | 1.42% | 1.39% | 1.39% | 1.39% |
+| AMD Ryzen 5 7535HS, MSVC 19.44 | 48 kHz | 1.84% | 1.81% | 1.81% | 1.80% |
 | AMD Ryzen 5 7535HS, MSVC 19.44 | 96 kHz | 1.69% | 1.56% | 1.58% | 1.55% |
 | AMD Ryzen 5 7535HS, MSVC 19.44 | 192 kHz | 1.86% | 1.81% | 1.61% | 1.60% |
 | Intel Core Ultra 5 245K, MSVC 19.44 | 44.1 kHz | 1.05% | 1.06% | 1.08% | 1.10% |
@@ -100,7 +100,7 @@ Load is the time to process a block divided by the duration of the block. 1% mea
 | AMD Ryzen 5 7535HS, clang-cl 19.1.5 | 48 kHz | 0.24% | 0.22% | 0.20% | 0.21% |
 | AMD Ryzen 5 7535HS, clang-cl 19.1.5 | 96 kHz | 0.48% | 0.41% | 0.38% | 0.37% |
 | AMD Ryzen 5 7535HS, MSVC 19.44 | 44.1 kHz | 0.40% | 0.34% | 0.33% | 0.31% |
-| AMD Ryzen 5 7535HS, MSVC 19.44 | 48 kHz | 0.29% | 0.25% | 0.23% | 0.23% |
+| AMD Ryzen 5 7535HS, MSVC 19.44 | 48 kHz | 0.41% | 0.35% | 0.33% | 0.33% |
 | AMD Ryzen 5 7535HS, MSVC 19.44 | 96 kHz | 0.54% | 0.44% | 0.39% | 0.37% |
 | AMD Ryzen 5 7535HS, MSVC 19.44 | 192 kHz | 0.72% | 0.58% | 0.49% | 0.44% |
 | Intel Core Ultra 5 245K, MSVC 19.44 | 44.1 kHz | 0.30% | 0.27% | 0.24% | 0.24% |
@@ -385,37 +385,37 @@ Error against the NAM Core fast path (energy of the difference relative to the e
 
 | Buffer | Ours p50 (us) | Ours p99 (us) | NAM Core p50 (us) | NAM Core p99 (us) | Speed-up (p50) |
 |---:|---:|---:|---:|---:|---:|
-| 64 | 18.90 | 22.40 | 63.80 | 71.05 | 3.35x |
-| 128 | 37.00 | 42.90 | 116.10 | 133.99 | 3.14x |
-| 256 | 74.30 | 88.89 | 225.60 | 262.70 | 3.03x |
-| 512 | 148.80 | 187.04 | 452.10 | 500.88 | 3.04x |
+| 64 | 24.50 | 43.00 | 85.30 | 133.21 | 3.48x |
+| 128 | 48.30 | 78.08 | 155.90 | 224.78 | 3.23x |
+| 256 | 96.30 | 146.41 | 303.60 | 518.00 | 3.15x |
+| 512 | 192.20 | 285.52 | 605.10 | 784.34 | 3.15x |
 
 **test-amp-and-cab.nam, A2-Lite**
 
 | Buffer | Ours p50 (us) | Ours p99 (us) | NAM Core p50 (us) | NAM Core p99 (us) | Speed-up (p50) |
 |---:|---:|---:|---:|---:|---:|
-| 64 | 3.80 | 4.15 | 20.90 | 22.40 | 5.50x |
-| 128 | 6.60 | 7.10 | 41.10 | 43.75 | 6.27x |
-| 256 | 12.20 | 14.30 | 80.60 | 86.20 | 6.61x |
-| 512 | 24.30 | 29.10 | 160.70 | 176.94 | 6.63x |
+| 64 | 5.40 | 9.05 | 27.90 | 40.20 | 5.19x |
+| 128 | 9.40 | 15.38 | 54.60 | 78.38 | 5.81x |
+| 256 | 17.60 | 21.89 | 106.90 | 145.62 | 6.07x |
+| 512 | 34.70 | 55.68 | 214.10 | 290.68 | 6.18x |
 
 **a2-example.nam, A2-Full**
 
 | Buffer | Ours p50 (us) | Ours p99 (us) | NAM Core p50 (us) | NAM Core p99 (us) | Speed-up (p50) |
 |---:|---:|---:|---:|---:|---:|
-| 64 | 19.00 | 22.10 | 64.20 | 71.65 | 3.41x |
-| 128 | 37.20 | 44.18 | 116.40 | 128.78 | 3.12x |
-| 256 | 74.60 | 83.62 | 226.00 | 248.19 | 3.03x |
-| 512 | 149.70 | 180.88 | 452.90 | 494.64 | 3.02x |
+| 64 | 24.80 | 33.86 | 85.60 | 128.45 | 3.48x |
+| 128 | 48.00 | 75.51 | 156.00 | 224.12 | 3.25x |
+| 256 | 96.10 | 118.13 | 302.70 | 432.19 | 3.15x |
+| 512 | 192.00 | 222.98 | 602.40 | 819.18 | 3.14x |
 
 **a2-example.nam, A2-Lite**
 
 | Buffer | Ours p50 (us) | Ours p99 (us) | NAM Core p50 (us) | NAM Core p99 (us) | Speed-up (p50) |
 |---:|---:|---:|---:|---:|---:|
-| 64 | 3.80 | 4.10 | 21.50 | 23.00 | 5.66x |
-| 128 | 6.70 | 7.20 | 42.10 | 44.18 | 6.28x |
-| 256 | 12.20 | 14.90 | 82.60 | 88.22 | 6.77x |
-| 512 | 24.40 | 31.02 | 164.60 | 183.16 | 6.76x |
+| 64 | 5.50 | 8.30 | 28.60 | 40.85 | 5.20x |
+| 128 | 9.40 | 12.40 | 56.00 | 79.08 | 5.94x |
+| 256 | 17.60 | 22.54 | 109.50 | 147.39 | 6.22x |
+| 512 | 34.60 | 43.40 | 218.50 | 255.94 | 6.32x |
 
 Error against the NAM Core fast path (energy of the difference relative to the energy of the signal): -126.0 dB or lower.
 
