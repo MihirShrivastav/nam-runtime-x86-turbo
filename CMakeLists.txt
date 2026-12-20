@@ -179,7 +179,7 @@ if(NAMTURBO_BASELINE)
   endif()
 
   # NAM Core as a static library: the baseline and the reference outputs. Built like its own tools: A2 fast path on.
-  file(GLOB NAM_SOURCES "${NAMCORE}/NAM/*.cpp" "${NAMCORE}/NAM/*/*.cpp")
+  file(GLOB_RECURSE NAM_SOURCES "${NAMCORE}/NAM/*.cpp")
   add_library(namcore STATIC ${NAM_SOURCES})
   target_include_directories(namcore SYSTEM PUBLIC "${NAMCORE}" "${NAMCORE}/Dependencies/eigen"
     "${NAMCORE}/Dependencies/nlohmann" "${NAMCORE}/Dependencies/AudioDSPTools/dsp")

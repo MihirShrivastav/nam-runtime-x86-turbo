@@ -61,7 +61,7 @@ Speed-up over the NAM Core A2 fast path, 48 kHz, model `test-amp-and-cab.nam`, m
 | Machine and compiler | 64 | 128 | 256 | 512 |
 |---|---:|---:|---:|---:|
 | AMD Ryzen 5 7535HS, clang-cl 19.1.5 | 2.8x | 2.5x | 2.4x | 2.4x |
-| AMD Ryzen 5 7535HS, MSVC 19.44 | 3.3x | 3.1x | 3.0x | 3.0x |
+| AMD Ryzen 5 7535HS, MSVC 19.44 | 3.5x | 3.2x | 3.2x | 3.2x |
 | Intel Core Ultra 5 245K, MSVC 19.44 | 3.2x | 3.0x | 2.8x | 2.8x |
 
 **A2-Lite** (buffer size in samples)
@@ -69,10 +69,12 @@ Speed-up over the NAM Core A2 fast path, 48 kHz, model `test-amp-and-cab.nam`, m
 | Machine and compiler | 64 | 128 | 256 | 512 |
 |---|---:|---:|---:|---:|
 | AMD Ryzen 5 7535HS, clang-cl 19.1.5 | 4.6x | 5.1x | 5.4x | 5.2x |
-| AMD Ryzen 5 7535HS, MSVC 19.44 | 5.5x | 6.3x | 6.6x | 6.6x |
+| AMD Ryzen 5 7535HS, MSVC 19.44 | 5.2x | 5.8x | 6.1x | 6.2x |
 | Intel Core Ultra 5 245K, MSVC 19.44 | 5.4x | 5.8x | 6.4x | 6.5x |
 
 <!-- results:end -->
+
+*Baseline note: AMD Ryzen 5 7535HS (MSVC 19.44, 48 kHz) was refreshed against `NeuralAmpModelerCore v0.7.0` (`98e6836`); Intel Core Ultra 5 245K and AMD `clang-cl` rows reflect `v0.6.0` (`d3189ed`).*
 
 **Linear, Sequential & Multichannel (v1.3.0).** Head-to-head against `NeuralAmpModelerCore` (compiled with `/O2 /arch:AVX2` + `NAM_ENABLE_A2_FAST`, 48 kHz, MSVC 19.44, Windows 11; full table in [docs/RESULTS.md](docs/RESULTS.md)):
 

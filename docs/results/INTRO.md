@@ -9,7 +9,7 @@ Processing time of `Processor::process` for one block, at buffer sizes of 64, 12
 `a2-example.nam` (NAM Core example), is listed in the detail tables and gives the same times: the processing time of an A2 model depends on
 its size (A2-Full or A2-Lite), not on its weights.
 
-The baseline is the NAM Core A2 fast path (commit `d3189ed`).
+The baseline is the NAM Core A2 fast path: AMD Ryzen 5 7535HS (MSVC 19.44, 48 kHz) was measured against NAM Core `v0.7.0` (commit `98e6836`); Intel Core Ultra 5 245K and AMD `clang-cl` entries reflect NAM Core `v0.6.0` (commit `d3189ed`).
 
 ## Method
 
