@@ -13,22 +13,32 @@
 
 namespace namturbo
 {
-struct PackedA2FullLayer
+#if defined(_MSC_VER)
+  #pragma warning(push)
+  #pragma warning(disable : 4324) // structure padded due to alignas(64)
+#endif
+struct alignas(64) PackedA2FullLayer
 {
+  alignas(64) float l1x1[64] = {};
+  alignas(32) float conv_b[8] = {};
+  alignas(32) float l1x1_b[8] = {};
+  alignas(32) float mixin[kMaxIoChannels][8] = {};
+  engine_util::AlignedFloats W; // K*64: [tap][in][out], 64-byte aligned
   int K = 0, D = 0, lookback = 0;
-  engine_util::AlignedFloats W; // K*64: [tap][in][out], 32-byte aligned
-  float conv_b[8] = {}, mixin[kMaxIoChannels][8] = {}, l1x1[64] = {}, l1x1_b[8] = {};
 };
 
-struct PackedA2Full
+struct alignas(64) PackedA2Full
 {
-  int in_channels = 1, out_channels = 1;
-  float rechannel[kMaxIoChannels][8] = {};
-  std::array<PackedA2FullLayer, kLayers> layers{};
-  float head_w[kMaxIoChannels][kHeadK][8] = {};
+  alignas(64) float head_w[kMaxIoChannels][kHeadK][8] = {};
+  alignas(32) float rechannel[kMaxIoChannels][8] = {};
   float head_b[kMaxIoChannels] = {};
   float head_scale = 0.0f;
+  int in_channels = 1, out_channels = 1;
+  std::array<PackedA2FullLayer, kLayers> layers{};
 };
+#if defined(_MSC_VER)
+  #pragma warning(pop)
+#endif
 
 struct PackedA2LiteLayer
 {

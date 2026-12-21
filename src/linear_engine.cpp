@@ -1,4 +1,5 @@
 #include "linear_engine.h"
+#include "engine_util.h"
 
 #include <immintrin.h>
 
@@ -254,6 +255,7 @@ public:
   {
     if (!ready_ || !in || !out || n < 1 || n > max_block_)
       throw std::invalid_argument("LinearEngine: invalid process call");
+    engine_util::ScopedNoDenormals no_denormals;
 
     if (in_ch_ == out_ch_)
     {

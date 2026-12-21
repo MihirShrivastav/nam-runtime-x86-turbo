@@ -113,30 +113,25 @@ void ring_write(float* ring, int R, uint32_t mask, int M, uint32_t pos, const fl
     copy_floats(ring + R, ring, n - first);
 }
 
-#if defined(_MSC_VER) && !defined(__clang__)
-  #define NAMTURBO_FORCEINLINE __forceinline
-#else
-  #define NAMTURBO_FORCEINLINE inline __attribute__((always_inline))
-#endif
-
 // Activation, head sum and 1x1 + residual for one vector of 8 frames, given the three convolution outputs.
 // LeakyReLU as max(z, slope*z): exact for slope in (0,1) and, unlike a branch, takes the same time whatever
 // the data; a NaN stays a NaN. `vec` is the vector's index in the block; channel o of X and HS is o*Mp floats on.
-NAMTURBO_FORCEINLINE void finish_vector(const PackedA2LiteLayer& L, __m256 z0, __m256 z1, __m256 z2, float* X, float* HS, int Mp, int vec,
-                                   bool first, bool last)
+NAMTURBO_FORCEINLINE void finish_vector(const PackedA2LiteLayer& L, __m256 z0, __m256 z1, __m256 z2,
+                                        float* NAMTURBO_RESTRICT X, float* NAMTURBO_RESTRICT HS, int Mp, int vec,
+                                        bool first, bool last)
 {
   const __m256 slope = _mm256_set1_ps(kLeakySlope);
   const __m256 a0 = _mm256_max_ps(z0, _mm256_mul_ps(slope, z0));
   const __m256 a1 = _mm256_max_ps(z1, _mm256_mul_ps(slope, z1));
   const __m256 a2 = _mm256_max_ps(z2, _mm256_mul_ps(slope, z2));
   float* hs = HS + vec * 8;
-  _mm256_storeu_ps(hs, first ? a0 : _mm256_add_ps(_mm256_loadu_ps(hs), a0));
-  _mm256_storeu_ps(hs + Mp, first ? a1 : _mm256_add_ps(_mm256_loadu_ps(hs + Mp), a1));
-  _mm256_storeu_ps(hs + 2 * Mp, first ? a2 : _mm256_add_ps(_mm256_loadu_ps(hs + 2 * Mp), a2));
+  _mm256_store_ps(hs, first ? a0 : _mm256_add_ps(_mm256_load_ps(hs), a0));
+  _mm256_store_ps(hs + Mp, first ? a1 : _mm256_add_ps(_mm256_load_ps(hs + Mp), a1));
+  _mm256_store_ps(hs + 2 * Mp, first ? a2 : _mm256_add_ps(_mm256_load_ps(hs + 2 * Mp), a2));
   if (last)
     return; // the last layer's residual feeds nothing: the head reads only the activations
   float* x = X + vec * 8;
-#define NAMTURBO_RESIDUAL(o)                                                                    {                                                                                          __m256 r = _mm256_set1_ps(L.l1x1_b[o]);                                                  r = _mm256_fmadd_ps(_mm256_set1_ps(L.l1x1[0 * C + (o)]), a0, r);                         r = _mm256_fmadd_ps(_mm256_set1_ps(L.l1x1[1 * C + (o)]), a1, r);                         r = _mm256_fmadd_ps(_mm256_set1_ps(L.l1x1[2 * C + (o)]), a2, r);                         _mm256_storeu_ps(x + (o) * Mp, _mm256_add_ps(_mm256_loadu_ps(x + (o) * Mp), r));       }
+#define NAMTURBO_RESIDUAL(o)                                                                    {                                                                                          __m256 r = _mm256_broadcast_ss(&L.l1x1_b[o]);                                            r = _mm256_fmadd_ps(_mm256_broadcast_ss(&L.l1x1[0 * C + (o)]), a0, r);                   r = _mm256_fmadd_ps(_mm256_broadcast_ss(&L.l1x1[1 * C + (o)]), a1, r);                   r = _mm256_fmadd_ps(_mm256_broadcast_ss(&L.l1x1[2 * C + (o)]), a2, r);                   _mm256_store_ps(x + (o) * Mp, _mm256_add_ps(_mm256_load_ps(x + (o) * Mp), r));         }
   NAMTURBO_RESIDUAL(0) NAMTURBO_RESIDUAL(1) NAMTURBO_RESIDUAL(2)
 #undef NAMTURBO_RESIDUAL
 }
@@ -168,15 +163,16 @@ NAMTURBO_FORCEINLINE void finish_vector(const PackedA2LiteLayer& L, __m256 z0, _
   }
 
 template <int FV, int K>
-inline void layer_tile(const PackedA2LiteLayer& L, int stride, const float* const* base, int v0, const float* IN, int in_ch, float* X, float* HS, int Mp,
-                       bool first, bool last)
+NAMTURBO_FORCEINLINE void layer_tile(const PackedA2LiteLayer& L, int stride, const float* const* NAMTURBO_RESTRICT base,
+                                     int v0, const float* NAMTURBO_RESTRICT IN, int in_ch, float* NAMTURBO_RESTRICT X,
+                                     float* NAMTURBO_RESTRICT HS, int Mp, bool first, bool last)
 {
-  const __m256 mx0 = _mm256_set1_ps(L.mixin[0][0]), mx1 = _mm256_set1_ps(L.mixin[0][1]), mx2 = _mm256_set1_ps(L.mixin[0][2]);
-  const __m256 b0 = _mm256_set1_ps(L.conv_b[0]), b1 = _mm256_set1_ps(L.conv_b[1]), b2 = _mm256_set1_ps(L.conv_b[2]);
-  const __m256 in0 = _mm256_loadu_ps(IN + v0 * 8);
+  const __m256 mx0 = _mm256_broadcast_ss(&L.mixin[0][0]), mx1 = _mm256_broadcast_ss(&L.mixin[0][1]), mx2 = _mm256_broadcast_ss(&L.mixin[0][2]);
+  const __m256 b0 = _mm256_broadcast_ss(&L.conv_b[0]), b1 = _mm256_broadcast_ss(&L.conv_b[1]), b2 = _mm256_broadcast_ss(&L.conv_b[2]);
+  const __m256 in0 = _mm256_load_ps(IN + v0 * 8);
   __m256 in1 = in0, in2 = in0;
-  if constexpr (FV > 1) in1 = _mm256_loadu_ps(IN + (v0 + 1) * 8);
-  if constexpr (FV > 2) in2 = _mm256_loadu_ps(IN + (v0 + 2) * 8);
+  if constexpr (FV > 1) in1 = _mm256_load_ps(IN + (v0 + 1) * 8);
+  if constexpr (FV > 2) in2 = _mm256_load_ps(IN + (v0 + 2) * 8);
   // aOF: output channel O, frame vector F of the tile.
   __m256 a00 = _mm256_fmadd_ps(mx0, in0, b0), a10 = _mm256_fmadd_ps(mx1, in0, b1), a20 = _mm256_fmadd_ps(mx2, in0, b2);
   __m256 a01 = a00, a11 = a10, a21 = a20, a02 = a00, a12 = a10, a22 = a20;
@@ -235,8 +231,16 @@ inline void layer_tile(const PackedA2LiteLayer& L, int stride, const float* cons
 #undef NAMTURBO_LITE_STEP
 
 // True iff every float in in[0..n) has exact bit pattern +0.0f (0x00000000).
-inline bool is_all_pos_zero(const float* in, int n)
+// Early-exits on the first sample so active audio skips the full scan.
+NAMTURBO_FORCEINLINE bool is_all_pos_zero(const float* in, int n)
 {
+  if (n > 0)
+  {
+    uint32_t first = 0;
+    std::memcpy(&first, in, sizeof(first));
+    if (first != 0)
+      return false;
+  }
   int i = 0;
   __m256i acc = _mm256_setzero_si256();
   for (; i + 8 <= n; i += 8)
@@ -396,19 +400,31 @@ public:
             _mm256_storeu_ps(X + c * Mp_ + v * 8, _mm256_mul_ps(r0, _mm256_loadu_ps(IN + v * 8)));
         }
       }
+      else if (in_ch == 2)
+      {
+        for (int c = 0; c < C; ++c)
+        {
+          const __m256 r0 = _mm256_broadcast_ss(&P.rechannel[0][c]);
+          const __m256 r1 = _mm256_broadcast_ss(&P.rechannel[1][c]);
+          for (int v = 0; v < nv; ++v)
+          {
+            __m256 acc = _mm256_mul_ps(r0, _mm256_load_ps(IN + v * 8));
+            acc = _mm256_fmadd_ps(r1, _mm256_load_ps(IN + size_t(Mp_) + v * 8), acc);
+            _mm256_store_ps(X + c * Mp_ + v * 8, acc);
+          }
+        }
+      }
       else
       {
         for (int c = 0; c < C; ++c)
         {
-          __m256 rv[kMaxIoChannels] = {};
-          for (int ic = 0; ic < in_ch; ++ic)
-            rv[ic] = _mm256_set1_ps(P.rechannel[ic][c]);
+          const __m256 r0 = _mm256_broadcast_ss(&P.rechannel[0][c]);
           for (int v = 0; v < nv; ++v)
           {
-            __m256 acc = _mm256_mul_ps(rv[0], _mm256_loadu_ps(IN + v * 8));
+            __m256 acc = _mm256_mul_ps(r0, _mm256_load_ps(IN + v * 8));
             for (int ic = 1; ic < in_ch; ++ic)
-              acc = _mm256_fmadd_ps(rv[ic], _mm256_loadu_ps(IN + size_t(ic) * Mp_ + v * 8), acc);
-            _mm256_storeu_ps(X + c * Mp_ + v * 8, acc);
+              acc = _mm256_fmadd_ps(_mm256_broadcast_ss(&P.rechannel[ic][c]), _mm256_load_ps(IN + size_t(ic) * Mp_ + v * 8), acc);
+            _mm256_store_ps(X + c * Mp_ + v * 8, acc);
           }
         }
       }
@@ -463,24 +479,40 @@ private:
     }
   }
 
-  // Head: y = head_b + sum over 16 taps and 3 channels of w * head_sum, then scaled. One accumulator per vector,
-  // up to 8 vectors at a time, each summed in the same order as the scalar reference.
+  // Head: y = head_b + sum over 16 taps and 3 channels of w * head_sum, then scaled.
+  // Explicit named __m256 registers (no __m256 acc[T] array) prevent MSVC from spilling accumulators to the stack.
   template <int T>
-  void head_tile(const PackedA2Lite& P, int oc, const float* const* hb, int v0)
+  NAMTURBO_FORCEINLINE void head_tile(const PackedA2Lite& P, int oc, const float* const* NAMTURBO_RESTRICT hb, int v0)
   {
-    __m256 acc[T];
-    for (int u = 0; u < T; ++u)
-      acc[u] = _mm256_set1_ps(P.head_b[oc]);
+    const __m256 b = _mm256_broadcast_ss(&P.head_b[oc]);
+    __m256 a0 = b, a1 = b, a2 = b, a3 = b, a4 = b, a5 = b, a6 = b, a7 = b;
     for (int k = 0; k < kHeadK; ++k)
+    {
+      const float* NAMTURBO_RESTRICT hk = hb[k] + v0 * 8;
       for (int j = 0; j < C; ++j)
       {
-        const __m256 wb = _mm256_set1_ps(P.head_w[oc][k][j]);
-        for (int u = 0; u < T; ++u)
-          acc[u] = _mm256_fmadd_ps(wb, _mm256_loadu_ps(hb[k] + j * head_stride_ + (v0 + u) * 8), acc[u]);
+        const __m256 wb = _mm256_broadcast_ss(&P.head_w[oc][k][j]);
+        const float* NAMTURBO_RESTRICT hj = hk + j * head_stride_;
+        a0 = _mm256_fmadd_ps(wb, _mm256_loadu_ps(hj + 0), a0);
+        if constexpr (T > 1) a1 = _mm256_fmadd_ps(wb, _mm256_loadu_ps(hj + 8),  a1);
+        if constexpr (T > 2) a2 = _mm256_fmadd_ps(wb, _mm256_loadu_ps(hj + 16), a2);
+        if constexpr (T > 3) a3 = _mm256_fmadd_ps(wb, _mm256_loadu_ps(hj + 24), a3);
+        if constexpr (T > 4) a4 = _mm256_fmadd_ps(wb, _mm256_loadu_ps(hj + 32), a4);
+        if constexpr (T > 5) a5 = _mm256_fmadd_ps(wb, _mm256_loadu_ps(hj + 40), a5);
+        if constexpr (T > 6) a6 = _mm256_fmadd_ps(wb, _mm256_loadu_ps(hj + 48), a6);
+        if constexpr (T > 7) a7 = _mm256_fmadd_ps(wb, _mm256_loadu_ps(hj + 56), a7);
       }
-    const __m256 scale = _mm256_set1_ps(P.head_scale);
-    for (int u = 0; u < T; ++u)
-      _mm256_storeu_ps(Y_.data() + (v0 + u) * 8, _mm256_mul_ps(scale, acc[u]));
+    }
+    const __m256 scale = _mm256_broadcast_ss(&P.head_scale);
+    float* NAMTURBO_RESTRICT dst = Y_.data() + v0 * 8;
+    _mm256_store_ps(dst + 0, _mm256_mul_ps(scale, a0));
+    if constexpr (T > 1) _mm256_store_ps(dst + 8,  _mm256_mul_ps(scale, a1));
+    if constexpr (T > 2) _mm256_store_ps(dst + 16, _mm256_mul_ps(scale, a2));
+    if constexpr (T > 3) _mm256_store_ps(dst + 24, _mm256_mul_ps(scale, a3));
+    if constexpr (T > 4) _mm256_store_ps(dst + 32, _mm256_mul_ps(scale, a4));
+    if constexpr (T > 5) _mm256_store_ps(dst + 40, _mm256_mul_ps(scale, a5));
+    if constexpr (T > 6) _mm256_store_ps(dst + 48, _mm256_mul_ps(scale, a6));
+    if constexpr (T > 7) _mm256_store_ps(dst + 56, _mm256_mul_ps(scale, a7));
   }
 
   void run_head(const PackedA2Lite& P, float* const* out, int n, int nv)
@@ -496,17 +528,18 @@ private:
       int v = 0;
       for (; v + 8 <= nv; v += 8)
         head_tile<8>(P, oc, hb, v);
-      switch (nv - v)
+      if (v + 4 <= nv)
       {
-        case 7: head_tile<7>(P, oc, hb, v); break;
-        case 6: head_tile<6>(P, oc, hb, v); break;
-        case 5: head_tile<5>(P, oc, hb, v); break;
-        case 4: head_tile<4>(P, oc, hb, v); break;
-        case 3: head_tile<3>(P, oc, hb, v); break;
-        case 2: head_tile<2>(P, oc, hb, v); break;
-        case 1: head_tile<1>(P, oc, hb, v); break;
-        default: break;
+        head_tile<4>(P, oc, hb, v);
+        v += 4;
       }
+      if (v + 2 <= nv)
+      {
+        head_tile<2>(P, oc, hb, v);
+        v += 2;
+      }
+      if (v < nv)
+        head_tile<1>(P, oc, hb, v);
       copy_floats(out[oc], Y_.data(), n);
     }
   }

@@ -54,11 +54,14 @@ else()
   target_compile_options(namturbo PRIVATE -Wall -Wextra)
 endif()
 
-# The AVX2 files (the engines and the resampler) need AVX2/FMA code generation. MSVC accepts the intrinsics without flags; GCC and
-# clang(-cl) need them. cpu_features.cpp is deliberately NOT given these flags: it must be safe to run on
-# a CPU without AVX2 (callers check it before ever reaching AVX2 code).
+# The AVX2 files (the engines and the resampler) need AVX2/FMA code generation. GCC and clang(-cl) need -mavx2 -mfma;
+# MSVC also benefits from /arch:AVX2 so scalar ops interleaved with 256-bit intrinsics emit VEX instructions instead of
+# legacy SSE (avoiding AVX-SSE transition penalties). cpu_features.cpp and processor.cpp are deliberately NOT given these
+# flags so callers can safely probe CPU support on non-AVX2 machines.
 if(NOT MSVC OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
   set_source_files_properties(src/a2_avx2.cpp src/a2_lite_avx2.cpp src/resampler.cpp src/linear_engine.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+else()
+  set_source_files_properties(src/a2_avx2.cpp src/a2_lite_avx2.cpp src/resampler.cpp src/linear_engine.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
 endif()
 
 # ---------------------------------------------------------------------------------------------------------------------
