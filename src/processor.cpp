@@ -789,8 +789,8 @@ void Processor::process(const float* in, float* out, int n) noexcept
     std::fill(out, out + n, 0.0f);
     return;
   }
-  const float* in_ptrs[1] = {in};
-  float* out_ptrs[1] = {out};
+  const float* in_ptrs[kMaxIoChannels] = {in};
+  float* out_ptrs[kMaxIoChannels] = {out};
   process_multi(in_ptrs, out_ptrs, n);
 }
 
@@ -803,8 +803,8 @@ void Processor::process(const double* in, double* out, int n) noexcept
     std::fill(out, out + n, 0.0);
     return;
   }
-  const double* in_ptrs[1] = {in};
-  double* out_ptrs[1] = {out};
+  const double* in_ptrs[kMaxIoChannels] = {in};
+  double* out_ptrs[kMaxIoChannels] = {out};
   process_multi(in_ptrs, out_ptrs, n);
 }
 

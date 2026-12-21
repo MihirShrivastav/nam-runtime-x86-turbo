@@ -339,8 +339,8 @@ public:
   {
     if (packed_->in_channels != 1 || packed_->out_channels != 1)
       throw std::invalid_argument("A2LiteAvx2::process: mono process() requires a 1->1 model");
-    const float* in_ptrs[1] = {in};
-    float* out_ptrs[1] = {out};
+    const float* in_ptrs[kMaxIoChannels] = {in};
+    float* out_ptrs[kMaxIoChannels] = {out};
     process_multi(in_ptrs, out_ptrs, n);
   }
 
@@ -485,7 +485,8 @@ private:
   NAMTURBO_FORCEINLINE void head_tile(const PackedA2Lite& P, int oc, const float* const* NAMTURBO_RESTRICT hb, int v0)
   {
     const __m256 b = _mm256_broadcast_ss(&P.head_b[oc]);
-    __m256 a0 = b, a1 = b, a2 = b, a3 = b, a4 = b, a5 = b, a6 = b, a7 = b;
+    __m256 a0 = b;
+    [[maybe_unused]] __m256 a1 = b, a2 = b, a3 = b, a4 = b, a5 = b, a6 = b, a7 = b;
     for (int k = 0; k < kHeadK; ++k)
     {
       const float* NAMTURBO_RESTRICT hk = hb[k] + v0 * 8;

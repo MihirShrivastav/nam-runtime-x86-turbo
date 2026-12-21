@@ -246,8 +246,8 @@ public:
   {
     if (in_ch_ != 1 || out_ch_ != 1)
       throw std::invalid_argument("LinearEngine: mono process() requires a 1->1 model");
-    const float* in_ptrs[1] = {in};
-    float* out_ptrs[1] = {out};
+    const float* in_ptrs[kMaxIoChannels] = {in};
+    float* out_ptrs[kMaxIoChannels] = {out};
     process_multi(in_ptrs, out_ptrs, n);
   }
 
