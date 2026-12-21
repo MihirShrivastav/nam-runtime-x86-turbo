@@ -613,8 +613,8 @@ PolyphaseStage::PolyphaseStage(int up, int down, const std::vector<double>& taps
       const std::int64_t index = phase + static_cast<std::int64_t>(taps_per_phase_ - 1 - t) * up;
       c[static_cast<std::size_t>(phase) * taps_per_phase_ + t] = index < n ? static_cast<float>(taps[static_cast<std::size_t>(index)]) : 0.0f;
     }
-  mirror_ = taps_per_phase_;
-  R_ = engine_util::next_pow2(taps_per_phase_ - 1 + max_input_block_);
+  mirror_ = taps_per_phase_ + max_input_block_ + 16;
+  R_ = engine_util::next_pow2(mirror_);
   mask_ = static_cast<std::uint32_t>(R_ - 1);
   ring_.assign_zero(static_cast<std::size_t>(R_ + mirror_));
 }
@@ -635,19 +635,146 @@ int PolyphaseStage::process_piece(const float* in, int n, float* out)
   mirrored_ring_write(ring, R_, mask_, mirror_, pos_, in, n);
   pos_ += static_cast<std::uint32_t>(n);
 
-  const float* coefficients = coefficients_.data();
+  const float* NAMTURBO_RESTRICT coefficients = coefficients_.data();
+
+  // Specialized AVX2 tiled kernel for 48 -> 96 kHz (up == 2, down == 1):
+  // Loads each input vector ONCE and computes both phase 0 and phase 1 simultaneously (zero horizontal sums).
+  if (up_ == 2 && down_ == 1 && phase_ == 0 && next_input_ == 0)
+  {
+    const float* NAMTURBO_RESTRICT c0 = coefficients;
+    const float* NAMTURBO_RESTRICT c1 = coefficients + taps_per_phase_;
+    const std::uint32_t read_idx0 = (block_start - static_cast<std::uint32_t>(history)) & mask_;
+    const float* NAMTURBO_RESTRICT x_base = ring + read_idx0;
+    int i = 0;
+    for (; i + 16 <= n; i += 16)
+    {
+      __m256 p0_0 = _mm256_setzero_ps(), p0_1 = _mm256_setzero_ps();
+      __m256 p1_0 = _mm256_setzero_ps(), p1_1 = _mm256_setzero_ps();
+      const float* NAMTURBO_RESTRICT xi = x_base + i;
+      for (int k = 0; k < taps_per_phase_; ++k)
+      {
+        const __m256 x0 = _mm256_loadu_ps(xi + k);
+        const __m256 x1 = _mm256_loadu_ps(xi + k + 8);
+        const __m256 w0 = _mm256_broadcast_ss(c0 + k);
+        const __m256 w1 = _mm256_broadcast_ss(c1 + k);
+        p0_0 = _mm256_fmadd_ps(w0, x0, p0_0);
+        p0_1 = _mm256_fmadd_ps(w0, x1, p0_1);
+        p1_0 = _mm256_fmadd_ps(w1, x0, p1_0);
+        p1_1 = _mm256_fmadd_ps(w1, x1, p1_1);
+      }
+      const __m256 lo0 = _mm256_unpacklo_ps(p0_0, p1_0), hi0 = _mm256_unpackhi_ps(p0_0, p1_0);
+      _mm256_storeu_ps(out + 2 * i,      _mm256_permute2f128_ps(lo0, hi0, 0x20));
+      _mm256_storeu_ps(out + 2 * i + 8,  _mm256_permute2f128_ps(lo0, hi0, 0x31));
+      const __m256 lo1 = _mm256_unpacklo_ps(p0_1, p1_1), hi1 = _mm256_unpackhi_ps(p0_1, p1_1);
+      _mm256_storeu_ps(out + 2 * i + 16, _mm256_permute2f128_ps(lo1, hi1, 0x20));
+      _mm256_storeu_ps(out + 2 * i + 24, _mm256_permute2f128_ps(lo1, hi1, 0x31));
+    }
+    for (; i + 8 <= n; i += 8)
+    {
+      __m256 p0 = _mm256_setzero_ps(), p1 = _mm256_setzero_ps();
+      const float* NAMTURBO_RESTRICT xi = x_base + i;
+      for (int k = 0; k < taps_per_phase_; ++k)
+      {
+        const __m256 x0 = _mm256_loadu_ps(xi + k);
+        p0 = _mm256_fmadd_ps(_mm256_broadcast_ss(c0 + k), x0, p0);
+        p1 = _mm256_fmadd_ps(_mm256_broadcast_ss(c1 + k), x0, p1);
+      }
+      const __m256 lo = _mm256_unpacklo_ps(p0, p1), hi = _mm256_unpackhi_ps(p0, p1);
+      _mm256_storeu_ps(out + 2 * i,     _mm256_permute2f128_ps(lo, hi, 0x20));
+      _mm256_storeu_ps(out + 2 * i + 8, _mm256_permute2f128_ps(lo, hi, 0x31));
+    }
+    for (; i < n; ++i)
+    {
+      const float* xi = x_base + i;
+      float s0 = 0.0f, s1 = 0.0f;
+      for (int k = 0; k < taps_per_phase_; ++k)
+      {
+        s0 = std::fmaf(c0[k], xi[k], s0);
+        s1 = std::fmaf(c1[k], xi[k], s1);
+      }
+      out[2 * i] = s0;
+      out[2 * i + 1] = s1;
+    }
+    return 2 * n;
+  }
+
+  // Specialized AVX2 tiled kernel for 96 -> 48 kHz (up == 1, down == 2):
+  // De-interleaves 16 input floats into 8 even (for c[2k]) and 8 odd (for c[2k+1]) per tap pair (zero horizontal sums).
+  if (up_ == 1 && down_ == 2)
+  {
+    const int avail = static_cast<int>(static_cast<std::int64_t>(n) - next_input_);
+    if (avail <= 0)
+    {
+      next_input_ -= n;
+      return 0;
+    }
+    const int num_out = (avail + 1) / 2;
+    const std::uint32_t read_idx0 = (block_start + static_cast<std::uint32_t>(next_input_) - static_cast<std::uint32_t>(history)) & mask_;
+    const float* NAMTURBO_RESTRICT x_base = ring + read_idx0;
+    int m = 0;
+    for (; m + 16 <= num_out; m += 16)
+    {
+      __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+      const float* NAMTURBO_RESTRICT xm = x_base + 2 * m;
+      for (int k = 0; k < taps_per_phase_; k += 2)
+      {
+        const __m256 ce = _mm256_broadcast_ss(coefficients + k);
+        const __m256 co = _mm256_broadcast_ss(coefficients + k + 1);
+        const float* xk = xm + k;
+        const __m256 v0 = _mm256_loadu_ps(xk);
+        const __m256 v1 = _mm256_loadu_ps(xk + 8);
+        const __m256 v2 = _mm256_loadu_ps(xk + 16);
+        const __m256 v3 = _mm256_loadu_ps(xk + 24);
+        const __m256 e0 = _mm256_castsi256_ps(_mm256_permute4x64_epi64(_mm256_castps_si256(_mm256_shuffle_ps(v0, v1, 0x88)), 0xD8));
+        const __m256 o0 = _mm256_castsi256_ps(_mm256_permute4x64_epi64(_mm256_castps_si256(_mm256_shuffle_ps(v0, v1, 0xDD)), 0xD8));
+        const __m256 e1 = _mm256_castsi256_ps(_mm256_permute4x64_epi64(_mm256_castps_si256(_mm256_shuffle_ps(v2, v3, 0x88)), 0xD8));
+        const __m256 o1 = _mm256_castsi256_ps(_mm256_permute4x64_epi64(_mm256_castps_si256(_mm256_shuffle_ps(v2, v3, 0xDD)), 0xD8));
+        a0 = _mm256_fmadd_ps(ce, e0, a0);
+        a0 = _mm256_fmadd_ps(co, o0, a0);
+        a1 = _mm256_fmadd_ps(ce, e1, a1);
+        a1 = _mm256_fmadd_ps(co, o1, a1);
+      }
+      _mm256_storeu_ps(out + m,     a0);
+      _mm256_storeu_ps(out + m + 8, a1);
+    }
+    for (; m + 8 <= num_out; m += 8)
+    {
+      __m256 a0 = _mm256_setzero_ps();
+      const float* NAMTURBO_RESTRICT xm = x_base + 2 * m;
+      for (int k = 0; k < taps_per_phase_; k += 2)
+      {
+        const float* xk = xm + k;
+        const __m256 v0 = _mm256_loadu_ps(xk);
+        const __m256 v1 = _mm256_loadu_ps(xk + 8);
+        const __m256 e0 = _mm256_castsi256_ps(_mm256_permute4x64_epi64(_mm256_castps_si256(_mm256_shuffle_ps(v0, v1, 0x88)), 0xD8));
+        const __m256 o0 = _mm256_castsi256_ps(_mm256_permute4x64_epi64(_mm256_castps_si256(_mm256_shuffle_ps(v0, v1, 0xDD)), 0xD8));
+        a0 = _mm256_fmadd_ps(_mm256_broadcast_ss(coefficients + k),     e0, a0);
+        a0 = _mm256_fmadd_ps(_mm256_broadcast_ss(coefficients + k + 1), o0, a0);
+      }
+      _mm256_storeu_ps(out + m, a0);
+    }
+    for (; m < num_out; ++m)
+    {
+      const float* xm = x_base + 2 * m;
+      float s = 0.0f;
+      for (int k = 0; k < taps_per_phase_; ++k)
+        s = std::fmaf(coefficients[k], xm[k], s);
+      out[m] = s;
+    }
+    next_input_ += 2 * num_out - n;
+    return num_out;
+  }
+
+  // Generic rational polyphase path (e.g. 44.1 <-> 48 kHz) with branchless phase wrap.
   int produced = 0;
   while (next_input_ < n)
   {
     const std::uint32_t read_idx = (block_start + static_cast<std::uint32_t>(next_input_) - static_cast<std::uint32_t>(history)) & mask_;
     out[produced++] = dot_product(ring + read_idx, coefficients + static_cast<std::size_t>(phase_) * taps_per_phase_, taps_per_phase_);
-    next_input_ += step_whole_;
     phase_ += step_fraction_;
-    if (phase_ >= up_)
-    {
-      phase_ -= up_;
-      ++next_input_;
-    }
+    const int wrap = phase_ >= up_ ? 1 : 0;
+    phase_ -= wrap * up_;
+    next_input_ += step_whole_ + wrap;
   }
   next_input_ -= n;
   return produced;
@@ -736,7 +863,17 @@ void Oversampler::upsample(const float* in, int n, float* const* phases)
     float* p3 = phases[3] + done;
     const float* e = mid192_e_.data();
     const float* o = mid192_o_.data();
-    for (int i = 0; i < piece; ++i)
+    int i = 0;
+    for (; i + 8 <= piece; i += 8)
+    {
+      const __m256 e0 = _mm256_loadu_ps(e + 2 * i), e1 = _mm256_loadu_ps(e + 2 * i + 8);
+      const __m256 o0 = _mm256_loadu_ps(o + 2 * i), o1 = _mm256_loadu_ps(o + 2 * i + 8);
+      _mm256_storeu_ps(p0 + i, _mm256_castsi256_ps(_mm256_permute4x64_epi64(_mm256_castps_si256(_mm256_shuffle_ps(e0, e1, 0x88)), 0xD8)));
+      _mm256_storeu_ps(p2 + i, _mm256_castsi256_ps(_mm256_permute4x64_epi64(_mm256_castps_si256(_mm256_shuffle_ps(e0, e1, 0xDD)), 0xD8)));
+      _mm256_storeu_ps(p1 + i, _mm256_castsi256_ps(_mm256_permute4x64_epi64(_mm256_castps_si256(_mm256_shuffle_ps(o0, o1, 0x88)), 0xD8)));
+      _mm256_storeu_ps(p3 + i, _mm256_castsi256_ps(_mm256_permute4x64_epi64(_mm256_castps_si256(_mm256_shuffle_ps(o0, o1, 0xDD)), 0xD8)));
+    }
+    for (; i < piece; ++i)
     {
       p0[i] = e[2 * i];
       p1[i] = o[2 * i];
@@ -766,12 +903,24 @@ void Oversampler::downsample(const float* const* phases, int n, float* out)
     const float* p3 = phases[3] + done;
     float* e = mid192_e_.data();
     float* o = mid192_o_.data();
-    for (int i = 0; i < piece; ++i)
+    int k = 0;
+    for (; k + 8 <= piece; k += 8)
     {
-      e[2 * i] = p0[i];
-      o[2 * i] = p1[i];
-      e[2 * i + 1] = p2[i];
-      o[2 * i + 1] = p3[i];
+      const __m256 v0 = _mm256_loadu_ps(p0 + k), v2 = _mm256_loadu_ps(p2 + k);
+      const __m256 v1 = _mm256_loadu_ps(p1 + k), v3 = _mm256_loadu_ps(p3 + k);
+      const __m256 elo = _mm256_unpacklo_ps(v0, v2), ehi = _mm256_unpackhi_ps(v0, v2);
+      const __m256 olo = _mm256_unpacklo_ps(v1, v3), ohi = _mm256_unpackhi_ps(v1, v3);
+      _mm256_storeu_ps(e + 2 * k,     _mm256_permute2f128_ps(elo, ehi, 0x20));
+      _mm256_storeu_ps(e + 2 * k + 8, _mm256_permute2f128_ps(elo, ehi, 0x31));
+      _mm256_storeu_ps(o + 2 * k,     _mm256_permute2f128_ps(olo, ohi, 0x20));
+      _mm256_storeu_ps(o + 2 * k + 8, _mm256_permute2f128_ps(olo, ohi, 0x31));
+    }
+    for (; k < piece; ++k)
+    {
+      e[2 * k] = p0[k];
+      o[2 * k] = p1[k];
+      e[2 * k + 1] = p2[k];
+      o[2 * k + 1] = p3[k];
     }
     down2_->process_split(e, o, 2 * piece, down96_.data());
     // Apply 1-sample delay at 2x rate and de-interleave into mid0_ (even) and mid1_ (odd) for down1_
