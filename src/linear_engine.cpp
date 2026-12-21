@@ -16,68 +16,228 @@ namespace
 {
 constexpr int kDirectThreshold = 512;
 constexpr int kPartBlock = 256;
-constexpr int kFftSize = kPartBlock * 2; // 512
-constexpr int kFftLog2 = 9;
+constexpr int kFftSize = kPartBlock * 2; // 512 real samples
+constexpr int kHalfFft = kFftSize / 2;   // 256 complex bins (packed RFFT)
 constexpr double kPi = 3.14159265358979323846;
 
-inline float hsum256_ps(__m256 v) noexcept
+// Output-vectorized broadcast-tap Direct FIR:
+// Computes out[0..n) = (accumulate ? out[i] : 0) + bias + sum_{k=0}^{L-1} h_rev[k] * x_base[i + k]
+// (optionally adding tail[0..n) when tail != nullptr).
+// Keeps up to 32 outputs (4 x __m256) in registers across all taps: zero horizontal sums, 4x weight reuse.
+NAMTURBO_FORCEINLINE void fir_direct_avx2(const float* NAMTURBO_RESTRICT h_rev, int head_len,
+                                          const float* NAMTURBO_RESTRICT x_base, float* NAMTURBO_RESTRICT out,
+                                          int n, float bias, const float* NAMTURBO_RESTRICT tail, bool accumulate) noexcept
 {
-  const __m128 lo = _mm256_castps256_ps128(v);
-  const __m128 hi = _mm256_extractf128_ps(v, 1);
-  __m128 s = _mm_add_ps(lo, hi);
-  s = _mm_hadd_ps(s, s);
-  s = _mm_hadd_ps(s, s);
-  return _mm_cvtss_f32(s);
-}
-
-// Dot product of two float arrays of length `len_pad8` (a multiple of 8).
-inline float dot_avx2(const float* a, const float* b, int len_pad8) noexcept
-{
-  __m256 acc0 = _mm256_setzero_ps();
-  __m256 acc1 = _mm256_setzero_ps();
+  const __m256 vbias = _mm256_set1_ps(bias);
   int i = 0;
-  for (; i + 16 <= len_pad8; i += 16)
+
+  for (; i + 32 <= n; i += 32)
   {
-    acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc0);
-    acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8), acc1);
+    __m256 a0 = vbias, a1 = vbias, a2 = vbias, a3 = vbias;
+    if (accumulate)
+    {
+      a0 = _mm256_add_ps(a0, _mm256_loadu_ps(out + i));
+      a1 = _mm256_add_ps(a1, _mm256_loadu_ps(out + i + 8));
+      a2 = _mm256_add_ps(a2, _mm256_loadu_ps(out + i + 16));
+      a3 = _mm256_add_ps(a3, _mm256_loadu_ps(out + i + 24));
+    }
+    if (tail)
+    {
+      a0 = _mm256_add_ps(a0, _mm256_loadu_ps(tail + i));
+      a1 = _mm256_add_ps(a1, _mm256_loadu_ps(tail + i + 8));
+      a2 = _mm256_add_ps(a2, _mm256_loadu_ps(tail + i + 16));
+      a3 = _mm256_add_ps(a3, _mm256_loadu_ps(tail + i + 24));
+    }
+    const float* NAMTURBO_RESTRICT xi = x_base + i;
+    for (int k = 0; k < head_len; ++k)
+    {
+      const __m256 hk = _mm256_broadcast_ss(h_rev + k);
+      const float* xk = xi + k;
+      a0 = _mm256_fmadd_ps(hk, _mm256_loadu_ps(xk),      a0);
+      a1 = _mm256_fmadd_ps(hk, _mm256_loadu_ps(xk + 8),  a1);
+      a2 = _mm256_fmadd_ps(hk, _mm256_loadu_ps(xk + 16), a2);
+      a3 = _mm256_fmadd_ps(hk, _mm256_loadu_ps(xk + 24), a3);
+    }
+    _mm256_storeu_ps(out + i,      a0);
+    _mm256_storeu_ps(out + i + 8,  a1);
+    _mm256_storeu_ps(out + i + 16, a2);
+    _mm256_storeu_ps(out + i + 24, a3);
   }
-  for (; i + 8 <= len_pad8; i += 8)
-    acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc0);
-  return hsum256_ps(_mm256_add_ps(acc0, acc1));
+
+  for (; i + 16 <= n; i += 16)
+  {
+    __m256 a0 = vbias, a1 = vbias;
+    if (accumulate)
+    {
+      a0 = _mm256_add_ps(a0, _mm256_loadu_ps(out + i));
+      a1 = _mm256_add_ps(a1, _mm256_loadu_ps(out + i + 8));
+    }
+    if (tail)
+    {
+      a0 = _mm256_add_ps(a0, _mm256_loadu_ps(tail + i));
+      a1 = _mm256_add_ps(a1, _mm256_loadu_ps(tail + i + 8));
+    }
+    const float* NAMTURBO_RESTRICT xi = x_base + i;
+    for (int k = 0; k < head_len; ++k)
+    {
+      const __m256 hk = _mm256_broadcast_ss(h_rev + k);
+      const float* xk = xi + k;
+      a0 = _mm256_fmadd_ps(hk, _mm256_loadu_ps(xk),     a0);
+      a1 = _mm256_fmadd_ps(hk, _mm256_loadu_ps(xk + 8), a1);
+    }
+    _mm256_storeu_ps(out + i,     a0);
+    _mm256_storeu_ps(out + i + 8, a1);
+  }
+
+  for (; i + 8 <= n; i += 8)
+  {
+    __m256 a0 = vbias;
+    if (accumulate) a0 = _mm256_add_ps(a0, _mm256_loadu_ps(out + i));
+    if (tail)       a0 = _mm256_add_ps(a0, _mm256_loadu_ps(tail + i));
+    const float* NAMTURBO_RESTRICT xi = x_base + i;
+    for (int k = 0; k < head_len; ++k)
+      a0 = _mm256_fmadd_ps(_mm256_broadcast_ss(h_rev + k), _mm256_loadu_ps(xi + k), a0);
+    _mm256_storeu_ps(out + i, a0);
+  }
+
+  for (; i < n; ++i)
+  {
+    float s = bias + (accumulate ? out[i] : 0.0f) + (tail ? tail[i] : 0.0f);
+    const float* NAMTURBO_RESTRICT xi = x_base + i;
+    for (int k = 0; k < head_len; ++k)
+      s += h_rev[k] * xi[k];
+    out[i] = s;
+  }
 }
 
-// Iterative radix-2 complex FFT (N = 512) with precomputed bit-reversal and twiddle tables.
-// Zero allocations during forward/inverse transforms.
-struct Radix2Fft512
+// Fused 1->2 stereo broadcast-tap Direct FIR: loads each x vector ONCE for both L and R outputs.
+NAMTURBO_FORCEINLINE void fir_direct_1to2_avx2(const float* NAMTURBO_RESTRICT h0, const float* NAMTURBO_RESTRICT h1,
+                                               int head_len, const float* NAMTURBO_RESTRICT x_base,
+                                               float* NAMTURBO_RESTRICT out0, float* NAMTURBO_RESTRICT out1,
+                                               int n, float bias0, float bias1,
+                                               const float* NAMTURBO_RESTRICT tail0, const float* NAMTURBO_RESTRICT tail1) noexcept
 {
-  int bitrev[kFftSize]{};
-  float tw_re[kFftSize / 2]{};
-  float tw_im[kFftSize / 2]{};
+  const __m256 vb0 = _mm256_set1_ps(bias0);
+  const __m256 vb1 = _mm256_set1_ps(bias1);
+  int i = 0;
 
-  Radix2Fft512() noexcept
+  for (; i + 16 <= n; i += 16)
   {
-    for (int i = 0; i < kFftSize; ++i)
+    __m256 l0 = vb0, l1 = vb0, r0 = vb1, r1 = vb1;
+    if (tail0)
     {
-      int x = i;
-      int r = 0;
-      for (int b = 0; b < kFftLog2; ++b)
-      {
-        r = (r << 1) | (x & 1);
-        x >>= 1;
-      }
-      bitrev[i] = r;
+      l0 = _mm256_add_ps(l0, _mm256_loadu_ps(tail0 + i));
+      l1 = _mm256_add_ps(l1, _mm256_loadu_ps(tail0 + i + 8));
+      r0 = _mm256_add_ps(r0, _mm256_loadu_ps(tail1 + i));
+      r1 = _mm256_add_ps(r1, _mm256_loadu_ps(tail1 + i + 8));
     }
-    for (int k = 0; k < kFftSize / 2; ++k)
+    const float* NAMTURBO_RESTRICT xi = x_base + i;
+    for (int k = 0; k < head_len; ++k)
     {
-      const double ang = -2.0 * kPi * static_cast<double>(k) / static_cast<double>(kFftSize);
-      tw_re[k] = static_cast<float>(std::cos(ang));
-      tw_im[k] = static_cast<float>(std::sin(ang));
+      const __m256 x0 = _mm256_loadu_ps(xi + k);
+      const __m256 x1 = _mm256_loadu_ps(xi + k + 8);
+      const __m256 wl = _mm256_broadcast_ss(h0 + k);
+      const __m256 wr = _mm256_broadcast_ss(h1 + k);
+      l0 = _mm256_fmadd_ps(wl, x0, l0);
+      l1 = _mm256_fmadd_ps(wl, x1, l1);
+      r0 = _mm256_fmadd_ps(wr, x0, r0);
+      r1 = _mm256_fmadd_ps(wr, x1, r1);
+    }
+    _mm256_storeu_ps(out0 + i,     l0);
+    _mm256_storeu_ps(out0 + i + 8, l1);
+    _mm256_storeu_ps(out1 + i,     r0);
+    _mm256_storeu_ps(out1 + i + 8, r1);
+  }
+
+  for (; i + 8 <= n; i += 8)
+  {
+    __m256 l0 = vb0, r0 = vb1;
+    if (tail0)
+    {
+      l0 = _mm256_add_ps(l0, _mm256_loadu_ps(tail0 + i));
+      r0 = _mm256_add_ps(r0, _mm256_loadu_ps(tail1 + i));
+    }
+    const float* NAMTURBO_RESTRICT xi = x_base + i;
+    for (int k = 0; k < head_len; ++k)
+    {
+      const __m256 x0 = _mm256_loadu_ps(xi + k);
+      l0 = _mm256_fmadd_ps(_mm256_broadcast_ss(h0 + k), x0, l0);
+      r0 = _mm256_fmadd_ps(_mm256_broadcast_ss(h1 + k), x0, r0);
+    }
+    _mm256_storeu_ps(out0 + i, l0);
+    _mm256_storeu_ps(out1 + i, r0);
+  }
+
+  for (; i < n; ++i)
+  {
+    float sl = bias0 + (tail0 ? tail0[i] : 0.0f);
+    float sr = bias1 + (tail1 ? tail1[i] : 0.0f);
+    const float* NAMTURBO_RESTRICT xi = x_base + i;
+    for (int k = 0; k < head_len; ++k)
+    {
+      const float x = xi[k];
+      sl += h0[k] * x;
+      sr += h1[k] * x;
+    }
+    out0[i] = sl;
+    out1[i] = sr;
+  }
+}
+
+// 256-point AVX2 Radix-4 Real-to-Complex FFT for 512 real samples (packed spectrum:
+// re[0] = DC, im[0] = Nyquist, re/im[1..255] = bins 1..255).
+// Inverse transform is unscaled (kernel partitions are pre-scaled by 1/256) and writes
+// directly to the 256-sample Overlap-Save tail output.
+#if defined(_MSC_VER)
+  #pragma warning(push)
+  #pragma warning(disable : 4324)
+#endif
+struct alignas(64) RealFft512
+{
+  int bitrev[kHalfFft]{};
+
+  // Prepacked contiguous radix-4 twiddles for stages q = 4 (len 16), q = 16 (len 64), q = 64 (len 256).
+  alignas(64) float s1_w1r[4]{},  s1_w1i[4]{},  s1_w2r[4]{},  s1_w2i[4]{},  s1_w3r[4]{},  s1_w3i[4]{};
+  alignas(64) float s2_w1r[16]{}, s2_w1i[16]{}, s2_w2r[16]{}, s2_w2i[16]{}, s2_w3r[16]{}, s2_w3i[16]{};
+  alignas(64) float s3_w1r[64]{}, s3_w1i[64]{}, s3_w2r[64]{}, s3_w2i[64]{}, s3_w3r[64]{}, s3_w3i[64]{};
+
+  // Real-to-complex unpack/pack twiddles W_k = exp(-j * 2*pi*k / 512) for k = 0..128.
+  alignas(64) float rtw_re[kHalfFft / 2 + 1]{};
+  alignas(64) float rtw_im[kHalfFft / 2 + 1]{};
+
+  RealFft512() noexcept
+  {
+    for (int i = 0; i < kHalfFft; ++i)
+      bitrev[i] = ((i & 3) << 6) | (((i >> 2) & 3) << 4) | (((i >> 4) & 3) << 2) | ((i >> 6) & 3);
+
+    auto fill_stage = [](int q, float* w1r, float* w1i, float* w2r, float* w2i, float* w3r, float* w3i)
+    {
+      const double len = static_cast<double>(4 * q);
+      for (int j = 0; j < q; ++j)
+      {
+        const double a1 = -2.0 * kPi * static_cast<double>(j) / len;
+        w1r[j] = static_cast<float>(std::cos(a1)); w1i[j] = static_cast<float>(std::sin(a1));
+        w2r[j] = static_cast<float>(std::cos(2.0 * a1)); w2i[j] = static_cast<float>(std::sin(2.0 * a1));
+        w3r[j] = static_cast<float>(std::cos(3.0 * a1)); w3i[j] = static_cast<float>(std::sin(3.0 * a1));
+      }
+    };
+    fill_stage(4,  s1_w1r, s1_w1i, s1_w2r, s1_w2i, s1_w3r, s1_w3i);
+    fill_stage(16, s2_w1r, s2_w1i, s2_w2r, s2_w2i, s2_w3r, s2_w3i);
+    fill_stage(64, s3_w1r, s3_w1i, s3_w2r, s3_w2i, s3_w3r, s3_w3i);
+
+    for (int k = 0; k <= kHalfFft / 2; ++k)
+    {
+      const double a = -2.0 * kPi * static_cast<double>(k) / static_cast<double>(kFftSize);
+      rtw_re[k] = static_cast<float>(std::cos(a));
+      rtw_im[k] = static_cast<float>(std::sin(a));
     }
   }
 
-  void transform(float* re, float* im, bool inverse) const noexcept
+  template <bool Inverse>
+  NAMTURBO_FORCEINLINE void fft256(float* NAMTURBO_RESTRICT re, float* NAMTURBO_RESTRICT im) const noexcept
   {
-    for (int i = 0; i < kFftSize; ++i)
+    // Base-4 digit reversal
+    for (int i = 0; i < kHalfFft; ++i)
     {
       const int j = bitrev[i];
       if (i < j)
@@ -87,70 +247,407 @@ struct Radix2Fft512
       }
     }
 
-    const float sign = inverse ? -1.0f : 1.0f;
-    for (int len = 2; len <= kFftSize; len <<= 1)
+    // Stage 0: len = 4, q = 1 (all twiddles = 1)
+    for (int i = 0; i < kHalfFft; i += 4)
     {
-      const int half = len >> 1;
-      const int stride = kFftSize / len;
-      for (int i = 0; i < kFftSize; i += len)
+      const float a_r = re[i], a_i = im[i];
+      const float b_r = re[i + 1], b_i = im[i + 1];
+      const float c_r = re[i + 2], c_i = im[i + 2];
+      const float d_r = re[i + 3], d_i = im[i + 3];
+      const float t0_r = a_r + c_r, t0_i = a_i + c_i;
+      const float t1_r = a_r - c_r, t1_i = a_i - c_i;
+      const float t2_r = b_r + d_r, t2_i = b_i + d_i;
+      const float t3_r = b_r - d_r, t3_i = b_i - d_i;
+      re[i]     = t0_r + t2_r; im[i]     = t0_i + t2_i;
+      re[i + 2] = t0_r - t2_r; im[i + 2] = t0_i - t2_i;
+      if constexpr (!Inverse)
       {
-        for (int j = 0; j < half; ++j)
+        re[i + 1] = t1_r + t3_i; im[i + 1] = t1_i - t3_r;
+        re[i + 3] = t1_r - t3_i; im[i + 3] = t1_i + t3_r;
+      }
+      else
+      {
+        re[i + 1] = t1_r - t3_i; im[i + 1] = t1_i + t3_r;
+        re[i + 3] = t1_r + t3_i; im[i + 3] = t1_i - t3_r;
+      }
+    }
+
+    // Stage 1: len = 16, q = 4 (128-bit SSE4/AVX)
+    {
+      const __m128 neg = _mm_set1_ps(-0.0f);
+      const __m128 w1r = _mm_load_ps(s1_w1r), w1i = Inverse ? _mm_xor_ps(_mm_load_ps(s1_w1i), neg) : _mm_load_ps(s1_w1i);
+      const __m128 w2r = _mm_load_ps(s1_w2r), w2i = Inverse ? _mm_xor_ps(_mm_load_ps(s1_w2i), neg) : _mm_load_ps(s1_w2i);
+      const __m128 w3r = _mm_load_ps(s1_w3r), w3i = Inverse ? _mm_xor_ps(_mm_load_ps(s1_w3i), neg) : _mm_load_ps(s1_w3i);
+      for (int i = 0; i < kHalfFft; i += 16)
+      {
+        const __m128 ar = _mm_load_ps(re + i),      ai = _mm_load_ps(im + i);
+        const __m128 br = _mm_load_ps(re + i + 4),  bi = _mm_load_ps(im + i + 4);
+        const __m128 cr = _mm_load_ps(re + i + 8),  ci = _mm_load_ps(im + i + 8);
+        const __m128 dr = _mm_load_ps(re + i + 12), di = _mm_load_ps(im + i + 12);
+
+        const __m128 x1r = _mm_fnmadd_ps(w1i, bi, _mm_mul_ps(w1r, br));
+        const __m128 x1i = _mm_fmadd_ps(w1i, br, _mm_mul_ps(w1r, bi));
+        const __m128 x2r = _mm_fnmadd_ps(w2i, ci, _mm_mul_ps(w2r, cr));
+        const __m128 x2i = _mm_fmadd_ps(w2i, cr, _mm_mul_ps(w2r, ci));
+        const __m128 x3r = _mm_fnmadd_ps(w3i, di, _mm_mul_ps(w3r, dr));
+        const __m128 x3i = _mm_fmadd_ps(w3i, dr, _mm_mul_ps(w3r, di));
+
+        const __m128 t0r = _mm_add_ps(ar, x2r), t0i = _mm_add_ps(ai, x2i);
+        const __m128 t1r = _mm_sub_ps(ar, x2r), t1i = _mm_sub_ps(ai, x2i);
+        const __m128 t2r = _mm_add_ps(x1r, x3r), t2i = _mm_add_ps(x1i, x3i);
+        const __m128 t3r = _mm_sub_ps(x1r, x3r), t3i = _mm_sub_ps(x1i, x3i);
+
+        _mm_store_ps(re + i,     _mm_add_ps(t0r, t2r)); _mm_store_ps(im + i,     _mm_add_ps(t0i, t2i));
+        _mm_store_ps(re + i + 8, _mm_sub_ps(t0r, t2r)); _mm_store_ps(im + i + 8, _mm_sub_ps(t0i, t2i));
+        if constexpr (!Inverse)
         {
-          const float wr = tw_re[j * stride];
-          const float wi = sign * tw_im[j * stride];
-          const int u = i + j;
-          const int v = u + half;
-          const float tr = wr * re[v] - wi * im[v];
-          const float ti = wr * im[v] + wi * re[v];
-          re[v] = re[u] - tr;
-          im[v] = im[u] - ti;
-          re[u] += tr;
-          im[u] += ti;
+          _mm_store_ps(re + i + 4,  _mm_add_ps(t1r, t3i)); _mm_store_ps(im + i + 4,  _mm_sub_ps(t1i, t3r));
+          _mm_store_ps(re + i + 12, _mm_sub_ps(t1r, t3i)); _mm_store_ps(im + i + 12, _mm_add_ps(t1i, t3r));
+        }
+        else
+        {
+          _mm_store_ps(re + i + 4,  _mm_sub_ps(t1r, t3i)); _mm_store_ps(im + i + 4,  _mm_add_ps(t1i, t3r));
+          _mm_store_ps(re + i + 12, _mm_add_ps(t1r, t3i)); _mm_store_ps(im + i + 12, _mm_sub_ps(t1i, t3r));
         }
       }
     }
 
-    if (inverse)
+    auto avx_stage = [&](int q, const float* w1r_p, const float* w1i_p, const float* w2r_p, const float* w2i_p,
+                         const float* w3r_p, const float* w3i_p)
     {
-      constexpr float inv_n = 1.0f / static_cast<float>(kFftSize);
-      const __m256 scale = _mm256_set1_ps(inv_n);
-      for (int i = 0; i < kFftSize; i += 8)
+      const __m256 neg = _mm256_set1_ps(-0.0f);
+      const int len = 4 * q;
+      for (int i = 0; i < kHalfFft; i += len)
       {
-        _mm256_storeu_ps(re + i, _mm256_mul_ps(_mm256_loadu_ps(re + i), scale));
-        _mm256_storeu_ps(im + i, _mm256_mul_ps(_mm256_loadu_ps(im + i), scale));
+        for (int j = 0; j < q; j += 8)
+        {
+          const __m256 w1r = _mm256_load_ps(w1r_p + j);
+          const __m256 w1i = Inverse ? _mm256_xor_ps(_mm256_load_ps(w1i_p + j), neg) : _mm256_load_ps(w1i_p + j);
+          const __m256 w2r = _mm256_load_ps(w2r_p + j);
+          const __m256 w2i = Inverse ? _mm256_xor_ps(_mm256_load_ps(w2i_p + j), neg) : _mm256_load_ps(w2i_p + j);
+          const __m256 w3r = _mm256_load_ps(w3r_p + j);
+          const __m256 w3i = Inverse ? _mm256_xor_ps(_mm256_load_ps(w3i_p + j), neg) : _mm256_load_ps(w3i_p + j);
+
+          const int p0 = i + j, p1 = p0 + q, p2 = p1 + q, p3 = p2 + q;
+          const __m256 ar = _mm256_load_ps(re + p0), ai = _mm256_load_ps(im + p0);
+          const __m256 br = _mm256_load_ps(re + p1), bi = _mm256_load_ps(im + p1);
+          const __m256 cr = _mm256_load_ps(re + p2), ci = _mm256_load_ps(im + p2);
+          const __m256 dr = _mm256_load_ps(re + p3), di = _mm256_load_ps(im + p3);
+
+          const __m256 x1r = _mm256_fnmadd_ps(w1i, bi, _mm256_mul_ps(w1r, br));
+          const __m256 x1i = _mm256_fmadd_ps(w1i, br, _mm256_mul_ps(w1r, bi));
+          const __m256 x2r = _mm256_fnmadd_ps(w2i, ci, _mm256_mul_ps(w2r, cr));
+          const __m256 x2i = _mm256_fmadd_ps(w2i, cr, _mm256_mul_ps(w2r, ci));
+          const __m256 x3r = _mm256_fnmadd_ps(w3i, di, _mm256_mul_ps(w3r, dr));
+          const __m256 x3i = _mm256_fmadd_ps(w3i, dr, _mm256_mul_ps(w3r, di));
+
+          const __m256 t0r = _mm256_add_ps(ar, x2r), t0i = _mm256_add_ps(ai, x2i);
+          const __m256 t1r = _mm256_sub_ps(ar, x2r), t1i = _mm256_sub_ps(ai, x2i);
+          const __m256 t2r = _mm256_add_ps(x1r, x3r), t2i = _mm256_add_ps(x1i, x3i);
+          const __m256 t3r = _mm256_sub_ps(x1r, x3r), t3i = _mm256_sub_ps(x1i, x3i);
+
+          _mm256_store_ps(re + p0, _mm256_add_ps(t0r, t2r)); _mm256_store_ps(im + p0, _mm256_add_ps(t0i, t2i));
+          _mm256_store_ps(re + p2, _mm256_sub_ps(t0r, t2r)); _mm256_store_ps(im + p2, _mm256_sub_ps(t0i, t2i));
+          if constexpr (!Inverse)
+          {
+            _mm256_store_ps(re + p1, _mm256_add_ps(t1r, t3i)); _mm256_store_ps(im + p1, _mm256_sub_ps(t1i, t3r));
+            _mm256_store_ps(re + p3, _mm256_sub_ps(t1r, t3i)); _mm256_store_ps(im + p3, _mm256_add_ps(t1i, t3r));
+          }
+          else
+          {
+            _mm256_store_ps(re + p1, _mm256_sub_ps(t1r, t3i)); _mm256_store_ps(im + p1, _mm256_add_ps(t1i, t3r));
+            _mm256_store_ps(re + p3, _mm256_add_ps(t1r, t3i)); _mm256_store_ps(im + p3, _mm256_sub_ps(t1i, t3r));
+          }
+        }
       }
+    };
+
+    // Stage 2 (q = 16) and Stage 3 (q = 64)
+    avx_stage(16, s2_w1r, s2_w1i, s2_w2r, s2_w2i, s2_w3r, s2_w3i);
+    avx_stage(64, s3_w1r, s3_w1i, s3_w2r, s3_w2i, s3_w3r, s3_w3i);
+  }
+
+  // Forward RFFT of 512 real samples (prev[0..255] followed by cur[0..255]) -> packed out_re/out_im[0..255].
+  void forward_pair(const float* NAMTURBO_RESTRICT prev, const float* NAMTURBO_RESTRICT cur,
+                    float* NAMTURBO_RESTRICT out_re, float* NAMTURBO_RESTRICT out_im) const noexcept
+  {
+    alignas(64) float zr[kHalfFft];
+    alignas(64) float zi[kHalfFft];
+
+    // AVX2 de-interleave 512 real floats into 256 even (zr) and 256 odd (zi) floats.
+    auto deinterleave = [](const float* NAMTURBO_RESTRICT src, float* NAMTURBO_RESTRICT ev, float* NAMTURBO_RESTRICT od, int n_pairs)
+    {
+      for (int k = 0; k < n_pairs; k += 8)
+      {
+        const __m256 v0 = _mm256_loadu_ps(src + 2 * k);
+        const __m256 v1 = _mm256_loadu_ps(src + 2 * k + 8);
+        const __m256 e_shuf = _mm256_shuffle_ps(v0, v1, 0x88); // [e0,e1,e4,e5 | e2,e3,e6,e7]
+        const __m256 o_shuf = _mm256_shuffle_ps(v0, v1, 0xDD);
+        const __m256 e = _mm256_castsi256_ps(_mm256_permute4x64_epi64(_mm256_castps_si256(e_shuf), 0xD8));
+        const __m256 o = _mm256_castsi256_ps(_mm256_permute4x64_epi64(_mm256_castps_si256(o_shuf), 0xD8));
+        _mm256_store_ps(ev + k, e);
+        _mm256_store_ps(od + k, o);
+      }
+    };
+    deinterleave(prev, zr, zi, kHalfFft / 2);
+    deinterleave(cur,  zr + kHalfFft / 2, zi + kHalfFft / 2, kHalfFft / 2);
+
+    fft256<false>(zr, zi);
+
+    out_re[0] = zr[0] + zi[0];
+    out_im[0] = zr[0] - zi[0];
+    out_re[kHalfFft / 2] = zr[kHalfFft / 2];
+    out_im[kHalfFft / 2] = -zi[kHalfFft / 2];
+
+    for (int k = 1; k < kHalfFft / 2; ++k)
+    {
+      const int m = kHalfFft - k;
+      const float er = 0.5f * (zr[k] + zr[m]);
+      const float ei = 0.5f * (zi[k] - zi[m]);
+      const float or_ = 0.5f * (zi[k] + zi[m]);
+      const float oi = 0.5f * (zr[m] - zr[k]);
+      const float wr = rtw_re[k], wi = rtw_im[k];
+      const float pr = wr * or_ - wi * oi;
+      const float pi = wr * oi + wi * or_;
+      out_re[k] = er + pr;
+      out_im[k] = ei + pi;
+      out_re[m] = er - pr;
+      out_im[m] = pi - ei;
+    }
+  }
+
+  // Inverse RFFT (unscaled; kernel partitions are pre-scaled by 1/256) writing ONLY the
+  // second half [256..511] (Overlap-Save valid output) directly into tail_out[0..255].
+  void inverse_tail(const float* NAMTURBO_RESTRICT in_re, const float* NAMTURBO_RESTRICT in_im,
+                    float* NAMTURBO_RESTRICT tail_out) const noexcept
+  {
+    alignas(64) float zr[kHalfFft];
+    alignas(64) float zi[kHalfFft];
+
+    zr[0] = 0.5f * (in_re[0] + in_im[0]);
+    zi[0] = 0.5f * (in_re[0] - in_im[0]);
+    zr[kHalfFft / 2] = in_re[kHalfFft / 2];
+    zi[kHalfFft / 2] = -in_im[kHalfFft / 2];
+
+    for (int k = 1; k < kHalfFft / 2; ++k)
+    {
+      const int m = kHalfFft - k;
+      const float er = 0.5f * (in_re[k] + in_re[m]);
+      const float ei = 0.5f * (in_im[k] - in_im[m]);
+      const float dr = 0.5f * (in_re[k] - in_re[m]);
+      const float di = 0.5f * (in_im[k] + in_im[m]);
+      const float wr = rtw_re[k], wi = rtw_im[k]; // W_k^* = (wr, -wi)
+      const float or_ = wr * dr + wi * di;
+      const float oi = wr * di - wi * dr;
+      zr[k] = er - oi;
+      zi[k] = ei + or_;
+      zr[m] = er + oi;
+      zi[m] = or_ - ei;
+    }
+
+    fft256<true>(zr, zi);
+
+    // Interleave second half zr[128..255] & zi[128..255] -> tail_out[0..255].
+    for (int k = 0; k < kHalfFft / 2; k += 8)
+    {
+      const __m256 ev = _mm256_load_ps(zr + kHalfFft / 2 + k);
+      const __m256 od = _mm256_load_ps(zi + kHalfFft / 2 + k);
+      const __m256 lo = _mm256_unpacklo_ps(ev, od);
+      const __m256 hi = _mm256_unpackhi_ps(ev, od);
+      _mm256_storeu_ps(tail_out + 2 * k,     _mm256_permute2f128_ps(lo, hi, 0x20));
+      _mm256_storeu_ps(tail_out + 2 * k + 8, _mm256_permute2f128_ps(lo, hi, 0x31));
+    }
+  }
+};
+#if defined(_MSC_VER)
+  #pragma warning(pop)
+#endif
+
+// Branchless 4x-unrolled FDL complex MAC over contiguous ring slice [p_begin..p_end)
+// where fdl index decreases with p: fdl_idx = fdl_start - p.
+NAMTURBO_FORCEINLINE void fdl_mac_range(const float* NAMTURBO_RESTRICT fdl_re, const float* NAMTURBO_RESTRICT fdl_im,
+                                        const float* NAMTURBO_RESTRICT part_re, const float* NAMTURBO_RESTRICT part_im,
+                                        float* NAMTURBO_RESTRICT acc_re, float* NAMTURBO_RESTRICT acc_im,
+                                        float& dc_acc, float& nyq_acc, int p_begin, int p_end, int fdl_start) noexcept
+{
+  int p = p_begin;
+  for (; p + 4 <= p_end; p += 4)
+  {
+    const float* xr0 = fdl_re + static_cast<std::size_t>(fdl_start - p) * kHalfFft;
+    const float* xi0 = fdl_im + static_cast<std::size_t>(fdl_start - p) * kHalfFft;
+    const float* xr1 = fdl_re + static_cast<std::size_t>(fdl_start - p - 1) * kHalfFft;
+    const float* xi1 = fdl_im + static_cast<std::size_t>(fdl_start - p - 1) * kHalfFft;
+    const float* xr2 = fdl_re + static_cast<std::size_t>(fdl_start - p - 2) * kHalfFft;
+    const float* xi2 = fdl_im + static_cast<std::size_t>(fdl_start - p - 2) * kHalfFft;
+    const float* xr3 = fdl_re + static_cast<std::size_t>(fdl_start - p - 3) * kHalfFft;
+    const float* xi3 = fdl_im + static_cast<std::size_t>(fdl_start - p - 3) * kHalfFft;
+
+    const float* hr0 = part_re + static_cast<std::size_t>(p) * kHalfFft;
+    const float* hi0 = part_im + static_cast<std::size_t>(p) * kHalfFft;
+    const float* hr1 = hr0 + kHalfFft; const float* hi1 = hi0 + kHalfFft;
+    const float* hr2 = hr1 + kHalfFft; const float* hi2 = hi1 + kHalfFft;
+    const float* hr3 = hr2 + kHalfFft; const float* hi3 = hi2 + kHalfFft;
+
+    dc_acc  += xr0[0] * hr0[0] + xr1[0] * hr1[0] + xr2[0] * hr2[0] + xr3[0] * hr3[0];
+    nyq_acc += xi0[0] * hi0[0] + xi1[0] * hi1[0] + xi2[0] * hi2[0] + xi3[0] * hi3[0];
+
+    for (int k = 0; k < kHalfFft; k += 8)
+    {
+      __m256 ar = _mm256_load_ps(acc_re + k);
+      __m256 ai = _mm256_load_ps(acc_im + k);
+
+      auto step = [&](const float* xr, const float* xi, const float* hr, const float* hi)
+      {
+        const __m256 vxr = _mm256_load_ps(xr + k), vxi = _mm256_load_ps(xi + k);
+        const __m256 vhr = _mm256_load_ps(hr + k), vhi = _mm256_load_ps(hi + k);
+        ar = _mm256_fmadd_ps(vxr, vhr, ar);
+        ar = _mm256_fnmadd_ps(vxi, vhi, ar);
+        ai = _mm256_fmadd_ps(vxr, vhi, ai);
+        ai = _mm256_fmadd_ps(vxi, vhr, ai);
+      };
+      step(xr0, xi0, hr0, hi0);
+      step(xr1, xi1, hr1, hi1);
+      step(xr2, xi2, hr2, hi2);
+      step(xr3, xi3, hr3, hi3);
+
+      _mm256_store_ps(acc_re + k, ar);
+      _mm256_store_ps(acc_im + k, ai);
+    }
+  }
+  for (; p < p_end; ++p)
+  {
+    const float* xr = fdl_re + static_cast<std::size_t>(fdl_start - p) * kHalfFft;
+    const float* xi = fdl_im + static_cast<std::size_t>(fdl_start - p) * kHalfFft;
+    const float* hr = part_re + static_cast<std::size_t>(p) * kHalfFft;
+    const float* hi = part_im + static_cast<std::size_t>(p) * kHalfFft;
+    dc_acc  += xr[0] * hr[0];
+    nyq_acc += xi[0] * hi[0];
+    for (int k = 0; k < kHalfFft; k += 8)
+    {
+      const __m256 vxr = _mm256_load_ps(xr + k), vxi = _mm256_load_ps(xi + k);
+      const __m256 vhr = _mm256_load_ps(hr + k), vhi = _mm256_load_ps(hi + k);
+      __m256 ar = _mm256_load_ps(acc_re + k);
+      __m256 ai = _mm256_load_ps(acc_im + k);
+      ar = _mm256_fmadd_ps(vxr, vhr, ar);
+      ar = _mm256_fnmadd_ps(vxi, vhi, ar);
+      ai = _mm256_fmadd_ps(vxr, vhi, ai);
+      ai = _mm256_fmadd_ps(vxi, vhr, ai);
+      _mm256_store_ps(acc_re + k, ar);
+      _mm256_store_ps(acc_im + k, ai);
+    }
+  }
+}
+
+// Fused 1->2 FDL MAC: loads shared mono FDL (vxr, vxi) ONCE for both L and R stereo IR kernels.
+NAMTURBO_FORCEINLINE void fdl_mac_1to2_range(const float* NAMTURBO_RESTRICT fdl_re, const float* NAMTURBO_RESTRICT fdl_im,
+                                             const float* NAMTURBO_RESTRICT hrL_base, const float* NAMTURBO_RESTRICT hiL_base,
+                                             const float* NAMTURBO_RESTRICT hrR_base, const float* NAMTURBO_RESTRICT hiR_base,
+                                             float* NAMTURBO_RESTRICT arL, float* NAMTURBO_RESTRICT aiL,
+                                             float* NAMTURBO_RESTRICT arR, float* NAMTURBO_RESTRICT aiR,
+                                             float& dcL, float& nyqL, float& dcR, float& nyqR,
+                                             int p_begin, int p_end, int fdl_start) noexcept
+{
+  for (int p = p_begin; p < p_end; ++p)
+  {
+    const float* xr  = fdl_re   + static_cast<std::size_t>(fdl_start - p) * kHalfFft;
+    const float* xi  = fdl_im   + static_cast<std::size_t>(fdl_start - p) * kHalfFft;
+    const float* hrL = hrL_base + static_cast<std::size_t>(p) * kHalfFft;
+    const float* hiL = hiL_base + static_cast<std::size_t>(p) * kHalfFft;
+    const float* hrR = hrR_base + static_cast<std::size_t>(p) * kHalfFft;
+    const float* hiR = hiR_base + static_cast<std::size_t>(p) * kHalfFft;
+    dcL  += xr[0] * hrL[0]; nyqL += xi[0] * hiL[0];
+    dcR  += xr[0] * hrR[0]; nyqR += xi[0] * hiR[0];
+    for (int k = 0; k < kHalfFft; k += 8)
+    {
+      const __m256 vxr = _mm256_load_ps(xr + k), vxi = _mm256_load_ps(xi + k);
+      const __m256 vhrL = _mm256_load_ps(hrL + k), vhiL = _mm256_load_ps(hiL + k);
+      const __m256 vhrR = _mm256_load_ps(hrR + k), vhiR = _mm256_load_ps(hiR + k);
+
+      __m256 aLr = _mm256_load_ps(arL + k), aLi = _mm256_load_ps(aiL + k);
+      __m256 aRr = _mm256_load_ps(arR + k), aRi = _mm256_load_ps(aiR + k);
+
+      aLr = _mm256_fmadd_ps(vxr, vhrL, aLr); aLr = _mm256_fnmadd_ps(vxi, vhiL, aLr);
+      aLi = _mm256_fmadd_ps(vxr, vhiL, aLi); aLi = _mm256_fmadd_ps(vxi, vhrL, aLi);
+      aRr = _mm256_fmadd_ps(vxr, vhrR, aRr); aRr = _mm256_fnmadd_ps(vxi, vhiR, aRr);
+      aRi = _mm256_fmadd_ps(vxr, vhiR, aRi); aRi = _mm256_fmadd_ps(vxi, vhrR, aRi);
+
+      _mm256_store_ps(arL + k, aLr); _mm256_store_ps(aiL + k, aLi);
+      _mm256_store_ps(arR + k, aRr); _mm256_store_ps(aiR + k, aRi);
+    }
+  }
+}
+
+// Fused 2->2 FDL MAC: loads shared kernel (vhr, vhi) ONCE for both L and R input FDLs.
+NAMTURBO_FORCEINLINE void fdl_mac_2to2_range(const float* NAMTURBO_RESTRICT fdlL_re, const float* NAMTURBO_RESTRICT fdlL_im,
+                                             const float* NAMTURBO_RESTRICT fdlR_re, const float* NAMTURBO_RESTRICT fdlR_im,
+                                             const float* NAMTURBO_RESTRICT hr_base, const float* NAMTURBO_RESTRICT hi_base,
+                                             float* NAMTURBO_RESTRICT arL, float* NAMTURBO_RESTRICT aiL,
+                                             float* NAMTURBO_RESTRICT arR, float* NAMTURBO_RESTRICT aiR,
+                                             float& dcL, float& nyqL, float& dcR, float& nyqR,
+                                             int p_begin, int p_end, int fdl_start) noexcept
+{
+  for (int p = p_begin; p < p_end; ++p)
+  {
+    const std::size_t f_off = static_cast<std::size_t>(fdl_start - p) * kHalfFft;
+    const float* xrL = fdlL_re + f_off; const float* xiL = fdlL_im + f_off;
+    const float* xrR = fdlR_re + f_off; const float* xiR = fdlR_im + f_off;
+    const float* hr  = hr_base + static_cast<std::size_t>(p) * kHalfFft;
+    const float* hi  = hi_base + static_cast<std::size_t>(p) * kHalfFft;
+    dcL  += xrL[0] * hr[0]; nyqL += xiL[0] * hi[0];
+    dcR  += xrR[0] * hr[0]; nyqR += xiR[0] * hi[0];
+    for (int k = 0; k < kHalfFft; k += 8)
+    {
+      const __m256 vhr = _mm256_load_ps(hr + k), vhi = _mm256_load_ps(hi + k);
+      const __m256 vxrL = _mm256_load_ps(xrL + k), vxiL = _mm256_load_ps(xiL + k);
+      const __m256 vxrR = _mm256_load_ps(xrR + k), vxiR = _mm256_load_ps(xiR + k);
+
+      __m256 aLr = _mm256_load_ps(arL + k), aLi = _mm256_load_ps(aiL + k);
+      __m256 aRr = _mm256_load_ps(arR + k), aRi = _mm256_load_ps(aiR + k);
+
+      aLr = _mm256_fmadd_ps(vxrL, vhr, aLr); aLr = _mm256_fnmadd_ps(vxiL, vhi, aLr);
+      aLi = _mm256_fmadd_ps(vxrL, vhi, aLi); aLi = _mm256_fmadd_ps(vxiL, vhr, aLi);
+      aRr = _mm256_fmadd_ps(vxrR, vhr, aRr); aRr = _mm256_fnmadd_ps(vxiR, vhi, aRr);
+      aRi = _mm256_fmadd_ps(vxrR, vhi, aRi); aRi = _mm256_fmadd_ps(vxiR, vhr, aRi);
+
+      _mm256_store_ps(arL + k, aLr); _mm256_store_ps(aiL + k, aLi);
+      _mm256_store_ps(arR + k, aRr); _mm256_store_ps(aiR + k, aRi);
+    }
+  }
+}
+
+struct PreparedKernel
+{
+  engine_util::AlignedFloats h_head_rev;
+  engine_util::AlignedFloats part_re;
+  engine_util::AlignedFloats part_im;
+};
+
+struct InputState
+{
+  engine_util::AlignedFloats hist_buf;
+  engine_util::AlignedFloats fdl_re, fdl_im;
+  engine_util::AlignedFloats prev_block, cur_block;
+
+  void reset(int head_len, int max_block, bool use_fft, int num_parts)
+  {
+    hist_buf.assign_zero(static_cast<std::size_t>(head_len + max_block + 32));
+    if (use_fft)
+    {
+      fdl_re.assign_zero(static_cast<std::size_t>(num_parts) * kHalfFft);
+      fdl_im.assign_zero(static_cast<std::size_t>(num_parts) * kHalfFft);
+      prev_block.assign_zero(kPartBlock);
+      cur_block.assign_zero(kPartBlock);
     }
   }
 };
 
-struct PreparedKernel
+struct OutputState
 {
-  std::vector<float> h_head_rev;
-  std::vector<float> part_re;
-  std::vector<float> part_im;
-};
-
-struct PathState
-{
-  std::vector<float> hist_buf;
-  std::vector<float> fdl_re, fdl_im;
-  std::vector<float> prev_block, cur_block, tail_out;
-  int fdl_head = 0;
-  int block_pos = 0;
-
-  void reset(int head_pad8, int max_block, bool use_fft, int num_parts)
+  engine_util::AlignedFloats tail_out;
+  void reset(bool use_fft)
   {
-    hist_buf.assign(static_cast<std::size_t>(head_pad8 + max_block + 16), 0.0f);
     if (use_fft)
-    {
-      fdl_re.assign(static_cast<std::size_t>(num_parts) * kFftSize, 0.0f);
-      fdl_im.assign(static_cast<std::size_t>(num_parts) * kFftSize, 0.0f);
-      prev_block.assign(kPartBlock, 0.0f);
-      cur_block.assign(kPartBlock, 0.0f);
-      tail_out.assign(kPartBlock, 0.0f);
-      fdl_head = 0;
-      block_pos = 0;
-    }
+      tail_out.assign_zero(kPartBlock + 8);
   }
 };
 
@@ -181,12 +678,14 @@ public:
     const int L = weights_->receptive_field;
     use_fft_ = (L > kDirectThreshold);
     head_len_ = use_fft_ ? kPartBlock : L;
-    head_pad8_ = ((head_len_ + 7) / 8) * 8;
     num_parts_ = use_fft_ ? ((L - kPartBlock + kPartBlock - 1) / kPartBlock) : 0;
 
     kernels_.resize(static_cast<std::size_t>(expected_kernels));
-    float tmp_re[kFftSize];
-    float tmp_im[kFftSize];
+    alignas(64) float zero_blk[kPartBlock] = {};
+    alignas(64) float part_blk[kPartBlock] = {};
+    alignas(64) float tmp_re[kHalfFft];
+    alignas(64) float tmp_im[kHalfFft];
+    constexpr float kInvHalfFft = 1.0f / static_cast<float>(kHalfFft); // 1/256 pre-scaled into kernel
 
     for (int k = 0; k < expected_kernels; ++k)
     {
@@ -195,50 +694,53 @@ public:
         throw std::invalid_argument("LinearEngine: impulse length mismatch");
 
       PreparedKernel& pk = kernels_[static_cast<std::size_t>(k)];
-      pk.h_head_rev.assign(static_cast<std::size_t>(head_pad8_), 0.0f);
+      pk.h_head_rev.assign_zero(static_cast<std::size_t>(head_len_ + 8));
       for (int i = 0; i < head_len_; ++i)
-        pk.h_head_rev[static_cast<std::size_t>(i)] = imp[static_cast<std::size_t>(head_len_ - 1 - i)];
+        pk.h_head_rev.data()[i] = imp[static_cast<std::size_t>(head_len_ - 1 - i)];
 
       if (use_fft_)
       {
-        pk.part_re.resize(static_cast<std::size_t>(num_parts_) * kFftSize, 0.0f);
-        pk.part_im.resize(static_cast<std::size_t>(num_parts_) * kFftSize, 0.0f);
+        pk.part_re.assign_zero(static_cast<std::size_t>(num_parts_) * kHalfFft);
+        pk.part_im.assign_zero(static_cast<std::size_t>(num_parts_) * kHalfFft);
         for (int p = 0; p < num_parts_; ++p)
         {
-          std::memset(tmp_re, 0, sizeof(tmp_re));
-          std::memset(tmp_im, 0, sizeof(tmp_im));
+          std::memset(part_blk, 0, sizeof(part_blk));
           const int start = (p + 1) * kPartBlock;
           const int count = std::min(kPartBlock, L - start);
           for (int i = 0; i < count; ++i)
-            tmp_re[i] = imp[static_cast<std::size_t>(start + i)];
-          fft_.transform(tmp_re, tmp_im, false);
-          std::memcpy(pk.part_re.data() + static_cast<std::size_t>(p) * kFftSize, tmp_re, sizeof(tmp_re));
-          std::memcpy(pk.part_im.data() + static_cast<std::size_t>(p) * kFftSize, tmp_im, sizeof(tmp_im));
+            part_blk[i] = imp[static_cast<std::size_t>(start + i)];
+          fft_.forward_pair(part_blk, zero_blk, tmp_re, tmp_im);
+          float* dst_re = pk.part_re.data() + static_cast<std::size_t>(p) * kHalfFft;
+          float* dst_im = pk.part_im.data() + static_cast<std::size_t>(p) * kHalfFft;
+          for (int b = 0; b < kHalfFft; ++b)
+          {
+            dst_re[b] = tmp_re[b] * kInvHalfFft;
+            dst_im[b] = tmp_im[b] * kInvHalfFft;
+          }
         }
       }
     }
 
-    const int num_paths = std::max(in_ch_, out_ch_);
-    paths_.resize(static_cast<std::size_t>(num_paths));
+    inputs_.resize(static_cast<std::size_t>(in_ch_));
+    outputs_.resize(static_cast<std::size_t>(out_ch_));
   }
 
   int in_channels() const override { return in_ch_; }
   int out_channels() const override { return out_ch_; }
 
-  void reset(int max_block) override
-  {
-    reset(max_block, true);
-  }
+  void reset(int max_block) override { reset(max_block, true); }
 
   void reset(int max_block, bool /*prewarm*/) override
   {
     if (max_block < 1 || max_block > kMaxEngineBlock)
       throw std::invalid_argument("LinearEngine: max_block out of range");
     max_block_ = max_block;
-    for (auto& path : paths_)
-      path.reset(head_pad8_, max_block_, use_fft_, num_parts_);
-    if (in_ch_ != out_ch_)
-      scratch_.assign(static_cast<std::size_t>(max_block_), 0.0f);
+    for (auto& inp : inputs_)
+      inp.reset(head_len_, max_block_, use_fft_, num_parts_);
+    for (auto& outp : outputs_)
+      outp.reset(use_fft_);
+    fdl_head_ = 0;
+    block_pos_ = 0;
     ready_ = true;
   }
 
@@ -257,30 +759,116 @@ public:
       throw std::invalid_argument("LinearEngine: invalid process call");
     engine_util::ScopedNoDenormals no_denormals;
 
-    if (in_ch_ == out_ch_)
+    const int hist_len = head_len_ - 1;
+    // Copy all inputs into their hist_bufs FIRST so arbitrary in/out aliasing is 100% safe without extra scratch.
+    for (int ic = 0; ic < in_ch_; ++ic)
+      std::memcpy(inputs_[static_cast<std::size_t>(ic)].hist_buf.data() + hist_len,
+                  in[ic], static_cast<std::size_t>(n) * sizeof(float));
+
+    if (!use_fft_)
     {
-      // Equal-channel: shared kernel[0] and bias[0] across all channels.
-      const float bias = weights_->biases[0];
-      for (int c = 0; c < in_ch_; ++c)
-        run_path(paths_[static_cast<std::size_t>(c)], kernels_[0], in[c], out[c], n, bias, false);
-    }
-    else if (in_ch_ == 1)
-    {
-      // One-to-many (e.g. mono -> stereo): copy in[0] to scratch_ first so in[0] == out[0] is safe.
-      std::memcpy(scratch_.data(), in[0], static_cast<std::size_t>(n) * sizeof(float));
-      for (int oc = 0; oc < out_ch_; ++oc)
-        run_path(paths_[static_cast<std::size_t>(oc)], kernels_[static_cast<std::size_t>(oc)],
-                 scratch_.data(), out[oc], n, weights_->biases[static_cast<std::size_t>(oc)], false);
+      if (in_ch_ == out_ch_)
+      {
+        const float bias = weights_->biases[0];
+        const float* h0 = kernels_[0].h_head_rev.data();
+        for (int c = 0; c < in_ch_; ++c)
+          fir_direct_avx2(h0, head_len_, inputs_[static_cast<std::size_t>(c)].hist_buf.data(),
+                          out[c], n, bias, nullptr, false);
+      }
+      else if (in_ch_ == 1)
+      {
+        const float* x0 = inputs_[0].hist_buf.data();
+        if (out_ch_ == 2)
+        {
+          fir_direct_1to2_avx2(kernels_[0].h_head_rev.data(), kernels_[1].h_head_rev.data(),
+                               head_len_, x0, out[0], out[1], n,
+                               weights_->biases[0], weights_->biases[1], nullptr, nullptr);
+        }
+        else
+        {
+          for (int oc = 0; oc < out_ch_; ++oc)
+            fir_direct_avx2(kernels_[static_cast<std::size_t>(oc)].h_head_rev.data(), head_len_, x0,
+                            out[oc], n, weights_->biases[static_cast<std::size_t>(oc)], nullptr, false);
+        }
+      }
+      else
+      {
+        fir_direct_avx2(kernels_[0].h_head_rev.data(), head_len_, inputs_[0].hist_buf.data(),
+                        out[0], n, weights_->biases[0], nullptr, false);
+        for (int ic = 1; ic < in_ch_; ++ic)
+          fir_direct_avx2(kernels_[static_cast<std::size_t>(ic)].h_head_rev.data(), head_len_,
+                          inputs_[static_cast<std::size_t>(ic)].hist_buf.data(), out[0], n, 0.0f, nullptr, true);
+      }
     }
     else
     {
-      // Many-to-one (e.g. stereo -> mono): accumulate into scratch_ first for aliasing safety.
-      const float bias = weights_->biases[0];
-      run_path(paths_[0], kernels_[0], in[0], scratch_.data(), n, bias, false);
-      for (int ic = 1; ic < in_ch_; ++ic)
-        run_path(paths_[static_cast<std::size_t>(ic)], kernels_[static_cast<std::size_t>(ic)],
-                 in[ic], scratch_.data(), n, 0.0f, true);
-      std::memcpy(out[0], scratch_.data(), static_cast<std::size_t>(n) * sizeof(float));
+      // Chunked zero-latency Partitioned FFT Overlap-Save (runs tiled direct FIR per chunk).
+      int done = 0;
+      while (done < n)
+      {
+        const int chunk = std::min(n - done, kPartBlock - block_pos_);
+        if (in_ch_ == out_ch_)
+        {
+          const float bias = weights_->biases[0];
+          const float* h0 = kernels_[0].h_head_rev.data();
+          for (int c = 0; c < in_ch_; ++c)
+            fir_direct_avx2(h0, head_len_,
+                            inputs_[static_cast<std::size_t>(c)].hist_buf.data() + done,
+                            out[c] + done, chunk, bias,
+                            outputs_[static_cast<std::size_t>(c)].tail_out.data() + block_pos_, false);
+        }
+        else if (in_ch_ == 1)
+        {
+          const float* x0 = inputs_[0].hist_buf.data() + done;
+          if (out_ch_ == 2)
+          {
+            fir_direct_1to2_avx2(kernels_[0].h_head_rev.data(), kernels_[1].h_head_rev.data(),
+                                 head_len_, x0, out[0] + done, out[1] + done, chunk,
+                                 weights_->biases[0], weights_->biases[1],
+                                 outputs_[0].tail_out.data() + block_pos_,
+                                 outputs_[1].tail_out.data() + block_pos_);
+          }
+          else
+          {
+            for (int oc = 0; oc < out_ch_; ++oc)
+              fir_direct_avx2(kernels_[static_cast<std::size_t>(oc)].h_head_rev.data(), head_len_, x0,
+                              out[oc] + done, chunk, weights_->biases[static_cast<std::size_t>(oc)],
+                              outputs_[static_cast<std::size_t>(oc)].tail_out.data() + block_pos_, false);
+          }
+        }
+        else
+        {
+          fir_direct_avx2(kernels_[0].h_head_rev.data(), head_len_,
+                          inputs_[0].hist_buf.data() + done, out[0] + done, chunk, weights_->biases[0],
+                          outputs_[0].tail_out.data() + block_pos_, false);
+          for (int ic = 1; ic < in_ch_; ++ic)
+            fir_direct_avx2(kernels_[static_cast<std::size_t>(ic)].h_head_rev.data(), head_len_,
+                            inputs_[static_cast<std::size_t>(ic)].hist_buf.data() + done,
+                            out[0] + done, chunk, 0.0f, nullptr, true);
+        }
+
+        for (int ic = 0; ic < in_ch_; ++ic)
+          std::memcpy(inputs_[static_cast<std::size_t>(ic)].cur_block.data() + block_pos_,
+                      inputs_[static_cast<std::size_t>(ic)].hist_buf.data() + hist_len + done,
+                      static_cast<std::size_t>(chunk) * sizeof(float));
+
+        done += chunk;
+        block_pos_ += chunk;
+        if (block_pos_ == kPartBlock)
+        {
+          advance_fft_all();
+          block_pos_ = 0;
+        }
+      }
+    }
+
+    if (hist_len > 0)
+    {
+      for (int ic = 0; ic < in_ch_; ++ic)
+      {
+        float* hb = inputs_[static_cast<std::size_t>(ic)].hist_buf.data();
+        std::memmove(hb, hb + n, static_cast<std::size_t>(hist_len) * sizeof(float));
+      }
     }
   }
 
@@ -290,107 +878,103 @@ public:
   }
 
 private:
-  void run_path(PathState& st, const PreparedKernel& pk, const float* in, float* out, int n, float bias, bool accumulate) noexcept
+  void advance_fft_all() noexcept
   {
-    const int hist_len = head_len_ - 1;
-    std::memcpy(st.hist_buf.data() + hist_len, in, static_cast<std::size_t>(n) * sizeof(float));
-
-    const float* h_ptr = pk.h_head_rev.data();
-    const float* x_base = st.hist_buf.data();
-
-    if (!use_fft_)
+    const std::size_t head_off = static_cast<std::size_t>(fdl_head_) * kHalfFft;
+    // 1. Forward RFFT ONCE per input channel (shared across all outputs for 1->N!).
+    for (int ic = 0; ic < in_ch_; ++ic)
     {
-      if (accumulate)
+      auto& inp = inputs_[static_cast<std::size_t>(ic)];
+      fft_.forward_pair(inp.prev_block.data(), inp.cur_block.data(),
+                        inp.fdl_re.data() + head_off, inp.fdl_im.data() + head_off);
+      std::memcpy(inp.prev_block.data(), inp.cur_block.data(), kPartBlock * sizeof(float));
+    }
+
+    const int split = std::min(num_parts_, fdl_head_ + 1); // [0..split): fdl = fdl_head - p; [split..num_parts): fdl = fdl_head + num_parts - p
+
+    // 2. Frequency-domain MAC + inverse RFFT (with fused 1->2, 2->2, and single-IFFT 2->1 fast paths).
+    if (in_ch_ == 1 && out_ch_ == 2)
+    {
+      alignas(64) float arL[kHalfFft] = {}, aiL[kHalfFft] = {}, arR[kHalfFft] = {}, aiR[kHalfFft] = {};
+      float dcL = 0.0f, nyqL = 0.0f, dcR = 0.0f, nyqR = 0.0f;
+      const auto& inp = inputs_[0];
+      fdl_mac_1to2_range(inp.fdl_re.data(), inp.fdl_im.data(),
+                         kernels_[0].part_re.data(), kernels_[0].part_im.data(),
+                         kernels_[1].part_re.data(), kernels_[1].part_im.data(),
+                         arL, aiL, arR, aiR, dcL, nyqL, dcR, nyqR, 0, split, fdl_head_);
+      if (split < num_parts_)
+        fdl_mac_1to2_range(inp.fdl_re.data(), inp.fdl_im.data(),
+                           kernels_[0].part_re.data(), kernels_[0].part_im.data(),
+                           kernels_[1].part_re.data(), kernels_[1].part_im.data(),
+                           arL, aiL, arR, aiR, dcL, nyqL, dcR, nyqR, split, num_parts_, fdl_head_ + num_parts_);
+      arL[0] = dcL; aiL[0] = nyqL;
+      arR[0] = dcR; aiR[0] = nyqR;
+      fft_.inverse_tail(arL, aiL, outputs_[0].tail_out.data());
+      fft_.inverse_tail(arR, aiR, outputs_[1].tail_out.data());
+    }
+    else if (in_ch_ == 2 && out_ch_ == 2)
+    {
+      alignas(64) float arL[kHalfFft] = {}, aiL[kHalfFft] = {}, arR[kHalfFft] = {}, aiR[kHalfFft] = {};
+      float dcL = 0.0f, nyqL = 0.0f, dcR = 0.0f, nyqR = 0.0f;
+      fdl_mac_2to2_range(inputs_[0].fdl_re.data(), inputs_[0].fdl_im.data(),
+                         inputs_[1].fdl_re.data(), inputs_[1].fdl_im.data(),
+                         kernels_[0].part_re.data(), kernels_[0].part_im.data(),
+                         arL, aiL, arR, aiR, dcL, nyqL, dcR, nyqR, 0, split, fdl_head_);
+      if (split < num_parts_)
+        fdl_mac_2to2_range(inputs_[0].fdl_re.data(), inputs_[0].fdl_im.data(),
+                           inputs_[1].fdl_re.data(), inputs_[1].fdl_im.data(),
+                           kernels_[0].part_re.data(), kernels_[0].part_im.data(),
+                           arL, aiL, arR, aiR, dcL, nyqL, dcR, nyqR, split, num_parts_, fdl_head_ + num_parts_);
+      arL[0] = dcL; aiL[0] = nyqL;
+      arR[0] = dcR; aiR[0] = nyqR;
+      fft_.inverse_tail(arL, aiL, outputs_[0].tail_out.data());
+      fft_.inverse_tail(arR, aiR, outputs_[1].tail_out.data());
+    }
+    else if (in_ch_ > 1 && out_ch_ == 1)
+    {
+      // Many-to-one: sum all input FDLs in frequency domain, then run only ONE inverse RFFT!
+      alignas(64) float acc_re[kHalfFft] = {}, acc_im[kHalfFft] = {};
+      float dc = 0.0f, nyq = 0.0f;
+      for (int ic = 0; ic < in_ch_; ++ic)
       {
-        for (int i = 0; i < n; ++i)
-          out[i] += bias + dot_avx2(h_ptr, x_base + i, head_pad8_);
+        const auto& inp = inputs_[static_cast<std::size_t>(ic)];
+        const auto& pk = kernels_[static_cast<std::size_t>(ic)];
+        fdl_mac_range(inp.fdl_re.data(), inp.fdl_im.data(), pk.part_re.data(), pk.part_im.data(),
+                      acc_re, acc_im, dc, nyq, 0, split, fdl_head_);
+        if (split < num_parts_)
+          fdl_mac_range(inp.fdl_re.data(), inp.fdl_im.data(), pk.part_re.data(), pk.part_im.data(),
+                        acc_re, acc_im, dc, nyq, split, num_parts_, fdl_head_ + num_parts_);
       }
-      else
-      {
-        for (int i = 0; i < n; ++i)
-          out[i] = bias + dot_avx2(h_ptr, x_base + i, head_pad8_);
-      }
+      acc_re[0] = dc;
+      acc_im[0] = nyq;
+      fft_.inverse_tail(acc_re, acc_im, outputs_[0].tail_out.data());
     }
     else
     {
-      for (int i = 0; i < n; ++i)
+      // 1->1, 1->N (N > 2), or N->N (N > 2)
+      alignas(64) float acc_re[kHalfFft];
+      alignas(64) float acc_im[kHalfFft];
+      for (int oc = 0; oc < out_ch_; ++oc)
       {
-        const float x_cur = x_base[hist_len + i];
-        const float y = bias + dot_avx2(h_ptr, x_base + i, head_pad8_) + st.tail_out[static_cast<std::size_t>(st.block_pos)];
-        if (accumulate)
-          out[i] += y;
-        else
-          out[i] = y;
-
-        st.cur_block[static_cast<std::size_t>(st.block_pos)] = x_cur;
-        ++st.block_pos;
-        if (st.block_pos == kPartBlock)
-        {
-          advance_fft_block(st, pk);
-          st.block_pos = 0;
-        }
+        std::memset(acc_re, 0, sizeof(acc_re));
+        std::memset(acc_im, 0, sizeof(acc_im));
+        float dc = 0.0f, nyq = 0.0f;
+        const auto& inp = inputs_[static_cast<std::size_t>(in_ch_ == 1 ? 0 : oc)];
+        const auto& pk = kernels_[static_cast<std::size_t>(in_ch_ == out_ch_ ? 0 : oc)];
+        fdl_mac_range(inp.fdl_re.data(), inp.fdl_im.data(), pk.part_re.data(), pk.part_im.data(),
+                      acc_re, acc_im, dc, nyq, 0, split, fdl_head_);
+        if (split < num_parts_)
+          fdl_mac_range(inp.fdl_re.data(), inp.fdl_im.data(), pk.part_re.data(), pk.part_im.data(),
+                        acc_re, acc_im, dc, nyq, split, num_parts_, fdl_head_ + num_parts_);
+        acc_re[0] = dc;
+        acc_im[0] = nyq;
+        fft_.inverse_tail(acc_re, acc_im, outputs_[static_cast<std::size_t>(oc)].tail_out.data());
       }
     }
 
-    if (hist_len > 0)
-      std::memmove(st.hist_buf.data(), st.hist_buf.data() + n, static_cast<std::size_t>(hist_len) * sizeof(float));
-  }
-
-  void advance_fft_block(PathState& st, const PreparedKernel& pk) noexcept
-  {
-    float frame_re[kFftSize];
-    float frame_im[kFftSize];
-    std::memcpy(frame_re, st.prev_block.data(), kPartBlock * sizeof(float));
-    std::memcpy(frame_re + kPartBlock, st.cur_block.data(), kPartBlock * sizeof(float));
-    std::memset(frame_im, 0, sizeof(frame_im));
-
-    fft_.transform(frame_re, frame_im, false);
-
-    const std::size_t head_off = static_cast<std::size_t>(st.fdl_head) * kFftSize;
-    std::memcpy(st.fdl_re.data() + head_off, frame_re, sizeof(frame_re));
-    std::memcpy(st.fdl_im.data() + head_off, frame_im, sizeof(frame_im));
-
-    float acc_re[kFftSize];
-    float acc_im[kFftSize];
-    std::memset(acc_re, 0, sizeof(acc_re));
-    std::memset(acc_im, 0, sizeof(acc_im));
-
-    for (int p = 0; p < num_parts_; ++p)
-    {
-      int fdl_idx = st.fdl_head - p;
-      if (fdl_idx < 0)
-        fdl_idx += num_parts_;
-      const float* xr = st.fdl_re.data() + static_cast<std::size_t>(fdl_idx) * kFftSize;
-      const float* xi = st.fdl_im.data() + static_cast<std::size_t>(fdl_idx) * kFftSize;
-      const float* hr = pk.part_re.data() + static_cast<std::size_t>(p) * kFftSize;
-      const float* hi = pk.part_im.data() + static_cast<std::size_t>(p) * kFftSize;
-
-      for (int k = 0; k < kFftSize; k += 8)
-      {
-        const __m256 vxr = _mm256_loadu_ps(xr + k);
-        const __m256 vxi = _mm256_loadu_ps(xi + k);
-        const __m256 vhr = _mm256_loadu_ps(hr + k);
-        const __m256 vhi = _mm256_loadu_ps(hi + k);
-        __m256 ar = _mm256_loadu_ps(acc_re + k);
-        __m256 ai = _mm256_loadu_ps(acc_im + k);
-
-        ar = _mm256_fmadd_ps(vxr, vhr, ar);
-        ar = _mm256_fnmadd_ps(vxi, vhi, ar);
-        ai = _mm256_fmadd_ps(vxr, vhi, ai);
-        ai = _mm256_fmadd_ps(vxi, vhr, ai);
-
-        _mm256_storeu_ps(acc_re + k, ar);
-        _mm256_storeu_ps(acc_im + k, ai);
-      }
-    }
-
-    fft_.transform(acc_re, acc_im, true);
-    std::memcpy(st.tail_out.data(), acc_re + kPartBlock, kPartBlock * sizeof(float));
-
-    std::memcpy(st.prev_block.data(), st.cur_block.data(), kPartBlock * sizeof(float));
-    ++st.fdl_head;
-    if (st.fdl_head == num_parts_)
-      st.fdl_head = 0;
+    ++fdl_head_;
+    if (fdl_head_ == num_parts_)
+      fdl_head_ = 0;
   }
 
   std::shared_ptr<const LinearWeights> weights_;
@@ -398,14 +982,15 @@ private:
   int out_ch_ = 1;
   bool use_fft_ = false;
   int head_len_ = 1;
-  int head_pad8_ = 8;
   int num_parts_ = 0;
 
-  Radix2Fft512 fft_;
+  RealFft512 fft_;
   std::vector<PreparedKernel> kernels_;
-  std::vector<PathState> paths_;
-  std::vector<float> scratch_;
+  std::vector<InputState> inputs_;
+  std::vector<OutputState> outputs_;
 
+  int fdl_head_ = 0;
+  int block_pos_ = 0;
   int max_block_ = 0;
   bool ready_ = false;
 };
