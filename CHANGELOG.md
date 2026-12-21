@@ -7,6 +7,38 @@ The version is defined in `include/namturbo/version.h`.
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-21
+
+### Performance
+
+- **A2-Full AVX2 microarchitecture overhaul** (`src/a2_avx2.cpp`, `src/a2_packed.h`):
+  - Replaced array-indexed accumulators with all-in-register named `__m256` accumulators (`T = 6`) eliminating MSVC stack spills.
+  - Fused `LeakyReLU` / `HardSwish` activation epilogue and stereo mixin fold directly into the convolution pass.
+  - Direct ring-to-ring residual update with `ring_mirror_fixup`, eliminating intermediate `X_` and `Z_` scratch buffers, plus vectorized head post-scale and 64-byte cache-line alignment.
+- **A2-Lite AVX2 pipeline overhaul** (`src/a2_lite_avx2.cpp`):
+  - Direct ring-to-ring residual update with `ring_mirror_fixup_3ch` (eliminating `X_` and 72 `ring_write` copies per block).
+  - Hoisted `l1x1` broadcasts, templated `<First, Last>` layer specialization, fused 2-output-channel stereo `head_tile_2oc<4>`, and direct store to `out[oc]` (eliminating `Y_`).
+- **Linear Radix-4 RFFT & tiled Direct FIR** (`src/linear_engine.cpp`, `src/sequential_engine.cpp`):
+  - Replaced 512-point complex FFT with a 256-point AVX2 Radix-4 Real-to-Complex RFFT (`RealFft512`) with `1/256` pre-scaled into kernel partitions.
+  - Output-vectorized 32/16/8-sample broadcast-tap Direct FIR (`fir_direct_avx2`, `fir_direct_1to2_avx2`), shared multichannel input FFT across output channels, branchless 4x-unrolled FDL, and 64-byte aligned ping-pong slabs in `SequentialEngine`.
+- **Resampler & oversampling AVX2 kernels** (`src/resampler.cpp`, `src/processor.cpp`, `CMakeLists.txt`):
+  - Added `/arch:AVX2` per-TU compilation for AVX2 sources under MSVC, 4-way `t`-tiled half-band oversampling, specialized AVX2 `1:2` & `2:1` polyphase kernels for 96/192 kHz with `std::fmaf` scalar tails for bit-exact block-split invariance, and AVX2 4x oversampling shuffles.
+  - Hoisted conditional `ScopedNoDenormals` to `Processor` / `LinearEngine`, added AVX2 `f64 <-> f32` conversion, cached EMA `alpha` and `1/ln(1.05)` in `Monitor`, and added `is_all_pos_zero` fast-exit.
+
+### Benchmark Highlights (vs `NeuralAmpModelerCore v0.7.0`, 48 kHz, MSVC 19.44)
+
+- **A2-Full (mono):** **3.2x–4.2x faster** on Intel Core Ultra 5 245K (`11.8 us` / 113x RT at buf 64, `-70.9%` CPU) and **3.4x–4.7x faster** on AMD Ryzen 5 7535HS (`22.6 us` / 59x RT at buf 64, `-73.5%` CPU) — up to **15.5% faster** than `v1.2.0`/`v1.3.0`.
+- **A2-Lite (mono):** **7.0x–7.8x faster** on Intel (`2.30 us` / 580x–675x RT, `-85.7%` to `-87.2%` CPU) and **7.2x–8.4x faster** on AMD (`4.00 us` / 333x–410x RT, `-86.0%` to `-88.1%` CPU) — **18%–26% faster** than `v1.2.0`/`v1.3.0`.
+- **Linear Partitioned FFT (`2048`–`4096` taps) & 1s Reverb (`48k` taps):** **6.7x–10.9x faster** (`-85%` to `-91%` CPU; `1.37 us` stereo 2048-tap FFT and `4.03 us` 1s stereo reverb on Intel at buf 64).
+- **Multichannel A2-Lite (`1->2`, `2->2`):** **14.3x–15.7x faster** on Intel and **20.1x–21.0x faster** on AMD (`-93%` to `-95%` CPU).
+- **Sequential (`A2-Full`/`A2-Lite` + `2048`-tap stereo IR):** **3.7x–7.9x faster** (`-73%` to `-87%` CPU).
+- **2x / 4x Oversampling:** A2-Full @ 2x OS (`23.9 us` Intel / `47.3 us` AMD at buf 64) and A2-Lite @ 4x OS (`9.9 us` Intel / `18.2 us` AMD) both run **faster than NAM Core at 1x**.
+
+### Documentation
+
+- Updated `external/NeuralAmpModelerCore` baseline submodule to `v0.7.0` (`98e6836`).
+- Refreshed `docs/RESULTS.md` and `README.md` with clean `v1.4.0` Intel Core Ultra 5 245K (P-core 0) and AMD Ryzen 5 7535HS measurements; archived prior results to `docs/RESULTS-old.md`.
+
 ## [1.3.0] - 2026-12-18
 
 ### Added
