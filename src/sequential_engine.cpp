@@ -1,6 +1,8 @@
 #include "sequential_engine.h"
+#include "engine_util.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <stdexcept>
 #include <utility>
@@ -45,19 +47,17 @@ public:
     for (auto& s : stages_)
       s->reset(max_block, chain_prewarm ? false : prewarm);
 
-    const std::size_t inter = stages_.size() > 1 ? stages_.size() - 1 : 0;
-    stage_bufs_.resize(inter);
-    stage_ptrs_.resize(inter);
-    for (std::size_t i = 0; i < inter; ++i)
+    // Allocate at most 2 contiguous 64-byte aligned ping-pong slabs for all intermediate stages.
+    const std::size_t num_slabs = stages_.size() > 2 ? 2 : (stages_.size() == 2 ? 1 : 0);
+    int max_inter_ch = 0;
+    for (std::size_t i = 0; i + 1 < stages_.size(); ++i)
+      max_inter_ch = std::max(max_inter_ch, stages_[i]->out_channels());
+    const std::size_t stride = static_cast<std::size_t>(((max_block_ + 15) / 16) * 16);
+    for (std::size_t b = 0; b < num_slabs; ++b)
     {
-      const int ch = stages_[i]->out_channels();
-      stage_bufs_[i].resize(static_cast<std::size_t>(ch));
-      stage_ptrs_[i].resize(static_cast<std::size_t>(ch));
-      for (int c = 0; c < ch; ++c)
-      {
-        stage_bufs_[i][static_cast<std::size_t>(c)].assign(static_cast<std::size_t>(max_block_), 0.0f);
-        stage_ptrs_[i][static_cast<std::size_t>(c)] = stage_bufs_[i][static_cast<std::size_t>(c)].data();
-      }
+      ping_pong_[b].assign_zero(static_cast<std::size_t>(max_inter_ch) * stride);
+      for (int c = 0; c < max_inter_ch; ++c)
+        slab_ptrs_[b][static_cast<std::size_t>(c)] = ping_pong_[b].data() + static_cast<std::size_t>(c) * stride;
     }
     ready_ = true;
 
@@ -93,6 +93,7 @@ public:
   {
     if (!ready_ || !in || !out || n < 1 || n > max_block_)
       throw std::invalid_argument("SequentialEngine: invalid process call");
+    engine_util::ScopedNoDenormals no_denormals;
 
     if (stages_.size() == 1)
     {
@@ -100,10 +101,15 @@ public:
       return;
     }
 
-    stages_[0]->process_multi(in, stage_ptrs_[0].data(), n);
+    stages_[0]->process_multi(in, slab_ptrs_[0].data(), n);
+    std::size_t cur = 0;
     for (std::size_t i = 1; i + 1 < stages_.size(); ++i)
-      stages_[i]->process_multi(stage_ptrs_[i - 1].data(), stage_ptrs_[i].data(), n);
-    stages_.back()->process_multi(stage_ptrs_.back().data(), out, n);
+    {
+      const std::size_t next = 1 - cur;
+      stages_[i]->process_multi(slab_ptrs_[cur].data(), slab_ptrs_[next].data(), n);
+      cur = next;
+    }
+    stages_.back()->process_multi(slab_ptrs_[cur].data(), out, n);
   }
 
   int prewarm_samples() const override
@@ -118,8 +124,8 @@ public:
 
 private:
   std::vector<std::unique_ptr<A2Engine>> stages_;
-  std::vector<std::vector<std::vector<float>>> stage_bufs_;
-  std::vector<std::vector<float*>> stage_ptrs_;
+  std::array<engine_util::AlignedFloats, 2> ping_pong_{};
+  std::array<std::array<float*, kMaxIoChannels>, 2> slab_ptrs_{};
   int in_ch_ = 1;
   int out_ch_ = 1;
   int max_block_ = 0;
