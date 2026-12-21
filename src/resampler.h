@@ -210,4 +210,8 @@ private:
   std::vector<float> fifo_; // ring buffer, power-of-two size
   std::size_t fifo_mask_ = 0, fifo_read_ = 0, fifo_count_ = 0;
 };
+
+// AVX2-accelerated f64 <-> f32 buffer conversions (compiled in resampler.cpp with AVX2 enabled).
+void convert_f64_to_f32_avx2(const double* src, float* dst, int n) noexcept;
+void convert_f32_to_f64_avx2(const float* src, double* dst, int n) noexcept;
 } // namespace namturbo

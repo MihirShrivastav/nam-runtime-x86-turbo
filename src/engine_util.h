@@ -15,6 +15,14 @@
   #define NAMTURBO_FTZ_X86 1
 #endif
 
+#if defined(_MSC_VER) && !defined(__clang__)
+  #define NAMTURBO_FORCEINLINE __forceinline
+  #define NAMTURBO_RESTRICT __restrict
+#else
+  #define NAMTURBO_FORCEINLINE inline __attribute__((always_inline))
+  #define NAMTURBO_RESTRICT __restrict__
+#endif
+
 namespace namturbo
 {
 namespace engine_util
@@ -35,7 +43,7 @@ inline unsigned long long& aligned_buffer_events() noexcept
   return events;
 }
 
-// Zeroed, 32-byte aligned float storage.
+// Zeroed, 64-byte (cache-line) aligned float storage.
 class AlignedFloats
 {
 public:
@@ -60,10 +68,10 @@ public:
     release();
     ++aligned_buffer_events();
 #if defined(_MSC_VER)
-    p_ = static_cast<float*>(_aligned_malloc(n * sizeof(float), 32));
+    p_ = static_cast<float*>(_aligned_malloc(n * sizeof(float), 64));
 #else
     void* p = nullptr;
-    if (posix_memalign(&p, 32, n * sizeof(float)) != 0)
+    if (posix_memalign(&p, 64, n * sizeof(float)) != 0)
       p = nullptr;
     p_ = static_cast<float*>(p);
 #endif
@@ -101,8 +109,16 @@ class ScopedNoDenormals
 {
 public:
 #if defined(NAMTURBO_FTZ_X86)
-  ScopedNoDenormals() : saved_(_mm_getcsr()) { _mm_setcsr(static_cast<unsigned>(saved_) | 0x8040u); }
-  ~ScopedNoDenormals() { _mm_setcsr(static_cast<unsigned>(saved_)); }
+  ScopedNoDenormals() : saved_(_mm_getcsr()), changed_((saved_ & 0x8040u) != 0x8040u)
+  {
+    if (changed_)
+      _mm_setcsr(static_cast<unsigned>(saved_) | 0x8040u);
+  }
+  ~ScopedNoDenormals()
+  {
+    if (changed_)
+      _mm_setcsr(static_cast<unsigned>(saved_));
+  }
 #else
   ScopedNoDenormals() = default;
 #endif
@@ -111,6 +127,7 @@ public:
 
 private:
   std::uint64_t saved_ = 0;
+  bool changed_ = false;
 };
 } // namespace engine_util
 } // namespace namturbo

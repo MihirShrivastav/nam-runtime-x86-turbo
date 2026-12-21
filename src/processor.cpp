@@ -14,6 +14,7 @@
 #include "a2_avx2.h"
 #include "a2_dispatch.h"
 #include "a2_engine.h"
+#include "engine_util.h"
 #include "linear_engine.h"
 #include "model_impl.h"
 #include "monitor.h"
@@ -73,6 +74,10 @@ SwapTicket::operator bool() const noexcept
   return impl_ && impl_->slot;
 }
 
+#if defined(_MSC_VER)
+  #pragma warning(push)
+  #pragma warning(disable : 4324) // structure padded due to alignas(64)
+#endif
 struct Processor::Impl
 {
   std::shared_ptr<const Model> model; // the current model used by prepare()
@@ -118,11 +123,15 @@ struct Processor::Impl
   bool monitoring = false;
   double ns_per_sample = 0.0;        // duration of one host sample
 
-  // adaptive mode: the audio thread keeps the smoothed load, service() on the control thread decides
-  std::atomic<bool> adaptive_on{false};
+  // adaptive mode: audio-thread-hot fields isolated on their own cache line from control-thread fields
+  alignas(64) std::atomic<bool> adaptive_on{false};
   std::atomic<double> load_ema{0.0};
   std::atomic<double> ema_tau_ns{300e6};      // read by the audio thread, changed by prepare() and by set_adaptive() while audio runs
-  AdaptiveConfig adaptive;                    // control thread from here on
+  int cached_ema_n = 0;                       // audio thread only: cached exp(-block_ns / tau)
+  double cached_ema_tau_ns = 0.0;
+  double cached_ema_alpha = 0.0;
+
+  alignas(64) AdaptiveConfig adaptive;        // control thread from here on
   std::shared_ptr<const Model> control_model; // the model most recently committed (or the one the processor was prepared with)
   double cost_ratio = 0.0;                    // cost of A2-Full per sample divided by that of A2-Lite, measured; 0 = unknown
   bool policy_downgraded = false;             // the adaptive mode, not the program, chose the current variant
@@ -503,9 +512,15 @@ struct Processor::Impl
     const double block_ns = ns_per_sample * n;
     if (monitoring)
       monitor.record(static_cast<std::uint64_t>(elapsed_ns), static_cast<std::uint64_t>(block_ns));
-    const double alpha = 1.0 - std::exp(-block_ns / ema_tau_ns.load(std::memory_order_relaxed));
+    const double tau = ema_tau_ns.load(std::memory_order_relaxed);
+    if (n != cached_ema_n || tau != cached_ema_tau_ns)
+    {
+      cached_ema_n = n;
+      cached_ema_tau_ns = tau;
+      cached_ema_alpha = 1.0 - std::exp(-block_ns / tau);
+    }
     const double previous = load_ema.load(std::memory_order_relaxed);
-    load_ema.store(previous + alpha * (elapsed_ns / block_ns - previous), std::memory_order_relaxed);
+    load_ema.store(previous + cached_ema_alpha * (elapsed_ns / block_ns - previous), std::memory_order_relaxed);
   }
 
   // Processes n <= max_block multichannel samples at the host rate. `in` and `out` channels may alias.
@@ -554,6 +569,9 @@ struct Processor::Impl
     }
   }
 };
+#if defined(_MSC_VER)
+  #pragma warning(pop)
+#endif
 
 Processor::Processor(std::shared_ptr<const Model> model)
   : impl_(std::make_unique<Impl>())
@@ -771,8 +789,8 @@ void Processor::process(const float* in, float* out, int n) noexcept
     std::fill(out, out + n, 0.0f);
     return;
   }
-  const float* in_ptrs[1] = {in};
-  float* out_ptrs[1] = {out};
+  const float* in_ptrs[kMaxIoChannels] = {in};
+  float* out_ptrs[kMaxIoChannels] = {out};
   process_multi(in_ptrs, out_ptrs, n);
 }
 
@@ -785,8 +803,8 @@ void Processor::process(const double* in, double* out, int n) noexcept
     std::fill(out, out + n, 0.0);
     return;
   }
-  const double* in_ptrs[1] = {in};
-  double* out_ptrs[1] = {out};
+  const double* in_ptrs[kMaxIoChannels] = {in};
+  double* out_ptrs[kMaxIoChannels] = {out};
   process_multi(in_ptrs, out_ptrs, n);
 }
 
@@ -802,6 +820,7 @@ void Processor::process_multi(const float* const* in, float* const* out, int n) 
   }
   const bool timed = impl_->monitoring || impl_->adaptive_on.load(std::memory_order_relaxed);
   const auto start = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+  engine_util::ScopedNoDenormals no_denormals;
   try
   {
     const float* in_slice[kMaxIoChannels] = {};
@@ -838,6 +857,7 @@ void Processor::process_multi(const double* const* in, double* const* out, int n
   }
   const bool timed = impl_->monitoring || impl_->adaptive_on.load(std::memory_order_relaxed);
   const auto start = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+  engine_util::ScopedNoDenormals no_denormals;
   try
   {
     const float* fin[kMaxIoChannels] = {};
@@ -851,20 +871,10 @@ void Processor::process_multi(const double* const* in, double* const* out, int n
     {
       const int m = std::min(n - done, impl_->max_block);
       for (int ic = 0; ic < impl_->in_ch; ++ic)
-      {
-        float* dst = impl_->in_f[static_cast<std::size_t>(ic)].data();
-        const double* src = in[ic] + done;
-        for (int i = 0; i < m; ++i)
-          dst[i] = static_cast<float>(src[i]);
-      }
+        convert_f64_to_f32_avx2(in[ic] + done, impl_->in_f[static_cast<std::size_t>(ic)].data(), m);
       impl_->run_multi(fin, fout, m);
       for (int oc = 0; oc < impl_->out_ch; ++oc)
-      {
-        const float* src = impl_->out_f[static_cast<std::size_t>(oc)].data();
-        double* dst = out[oc] + done;
-        for (int i = 0; i < m; ++i)
-          dst[i] = static_cast<double>(src[i]);
-      }
+        convert_f32_to_f64_avx2(impl_->out_f[static_cast<std::size_t>(oc)].data(), out[oc] + done, m);
       done += m;
     }
   }

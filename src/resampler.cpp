@@ -231,6 +231,28 @@ void HalfBandUp2x::process_split_piece(const float* in, int n, float* even_out, 
   std::memcpy(odd_out, base - (M_ - 1), static_cast<std::size_t>(n) * sizeof(float));
 
   int t = 0;
+  for (; t + 32 <= n; t += 32)
+  {
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    __m256 acc2 = _mm256_setzero_ps();
+    __m256 acc3 = _mm256_setzero_ps();
+    const float* NAMTURBO_RESTRICT b = base + t;
+    for (int k = 0; k < M_; ++k)
+    {
+      const __m256 vc = _mm256_broadcast_ss(c2 + k);
+      const float* bp = b - (M_ - 1 - k);
+      const float* bm = b - (M_ + k);
+      acc0 = _mm256_fmadd_ps(vc, _mm256_add_ps(_mm256_loadu_ps(bp),      _mm256_loadu_ps(bm)),      acc0);
+      acc1 = _mm256_fmadd_ps(vc, _mm256_add_ps(_mm256_loadu_ps(bp + 8),  _mm256_loadu_ps(bm + 8)),  acc1);
+      acc2 = _mm256_fmadd_ps(vc, _mm256_add_ps(_mm256_loadu_ps(bp + 16), _mm256_loadu_ps(bm + 16)), acc2);
+      acc3 = _mm256_fmadd_ps(vc, _mm256_add_ps(_mm256_loadu_ps(bp + 24), _mm256_loadu_ps(bm + 24)), acc3);
+    }
+    _mm256_storeu_ps(even_out + t,      acc0);
+    _mm256_storeu_ps(even_out + t + 8,  acc1);
+    _mm256_storeu_ps(even_out + t + 16, acc2);
+    _mm256_storeu_ps(even_out + t + 24, acc3);
+  }
   for (; t + 8 <= n; t += 8)
   {
     __m256 acc = _mm256_setzero_ps();
@@ -238,7 +260,7 @@ void HalfBandUp2x::process_split_piece(const float* in, int n, float* even_out, 
     for (int k = 0; k < M_; ++k)
     {
       const __m256 sum = _mm256_add_ps(_mm256_loadu_ps(b - (M_ - 1 - k)), _mm256_loadu_ps(b - (M_ + k)));
-      acc = _mm256_fmadd_ps(_mm256_set1_ps(c2[k]), sum, acc);
+      acc = _mm256_fmadd_ps(_mm256_broadcast_ss(c2 + k), sum, acc);
     }
     _mm256_storeu_ps(even_out + t, acc);
   }
@@ -279,6 +301,37 @@ void HalfBandUp2x::process_interleaved_piece(const float* in, int n, float* out2
   const float* c2 = coeffs2_.data();
 
   int t = 0;
+  for (; t + 32 <= n; t += 32)
+  {
+    __m256 ev0 = _mm256_setzero_ps();
+    __m256 ev1 = _mm256_setzero_ps();
+    __m256 ev2 = _mm256_setzero_ps();
+    __m256 ev3 = _mm256_setzero_ps();
+    const float* NAMTURBO_RESTRICT b = base + t;
+    for (int k = 0; k < M_; ++k)
+    {
+      const __m256 vc = _mm256_broadcast_ss(c2 + k);
+      const float* bp = b - (M_ - 1 - k);
+      const float* bm = b - (M_ + k);
+      ev0 = _mm256_fmadd_ps(vc, _mm256_add_ps(_mm256_loadu_ps(bp),      _mm256_loadu_ps(bm)),      ev0);
+      ev1 = _mm256_fmadd_ps(vc, _mm256_add_ps(_mm256_loadu_ps(bp + 8),  _mm256_loadu_ps(bm + 8)),  ev1);
+      ev2 = _mm256_fmadd_ps(vc, _mm256_add_ps(_mm256_loadu_ps(bp + 16), _mm256_loadu_ps(bm + 16)), ev2);
+      ev3 = _mm256_fmadd_ps(vc, _mm256_add_ps(_mm256_loadu_ps(bp + 24), _mm256_loadu_ps(bm + 24)), ev3);
+    }
+    const float* od_ptr = b - (M_ - 1);
+    auto store_interleaved = [&](__m256 ev, int off)
+    {
+      const __m256 od = _mm256_loadu_ps(od_ptr + off);
+      const __m256 lo = _mm256_unpacklo_ps(ev, od);
+      const __m256 hi = _mm256_unpackhi_ps(ev, od);
+      _mm256_storeu_ps(out2x + 2 * (t + off),     _mm256_permute2f128_ps(lo, hi, 0x20));
+      _mm256_storeu_ps(out2x + 2 * (t + off) + 8, _mm256_permute2f128_ps(lo, hi, 0x31));
+    };
+    store_interleaved(ev0, 0);
+    store_interleaved(ev1, 8);
+    store_interleaved(ev2, 16);
+    store_interleaved(ev3, 24);
+  }
   for (; t + 8 <= n; t += 8)
   {
     __m256 ev = _mm256_setzero_ps();
@@ -286,7 +339,7 @@ void HalfBandUp2x::process_interleaved_piece(const float* in, int n, float* out2
     for (int k = 0; k < M_; ++k)
     {
       const __m256 sum = _mm256_add_ps(_mm256_loadu_ps(b - (M_ - 1 - k)), _mm256_loadu_ps(b - (M_ + k)));
-      ev = _mm256_fmadd_ps(_mm256_set1_ps(c2[k]), sum, ev);
+      ev = _mm256_fmadd_ps(_mm256_broadcast_ss(c2 + k), sum, ev);
     }
     const __m256 od = _mm256_loadu_ps(b - (M_ - 1));
     const __m256 lo = _mm256_unpacklo_ps(ev, od);
@@ -384,6 +437,28 @@ void HalfBandDown2x::process_split_piece(const float* even_in, const float* odd_
   const __m256 half = _mm256_set1_ps(0.5f);
 
   int t = 0;
+  for (; t + 32 <= n; t += 32)
+  {
+    __m256 acc0 = _mm256_mul_ps(half, _mm256_loadu_ps(base1 + t));
+    __m256 acc1 = _mm256_mul_ps(half, _mm256_loadu_ps(base1 + t + 8));
+    __m256 acc2 = _mm256_mul_ps(half, _mm256_loadu_ps(base1 + t + 16));
+    __m256 acc3 = _mm256_mul_ps(half, _mm256_loadu_ps(base1 + t + 24));
+    const float* NAMTURBO_RESTRICT b0 = base0 + t;
+    for (int k = 0; k < M_; ++k)
+    {
+      const __m256 vc = _mm256_broadcast_ss(cf + k);
+      const float* bp = b0 - (M_ - 1 - k);
+      const float* bm = b0 - (M_ + k);
+      acc0 = _mm256_fmadd_ps(vc, _mm256_add_ps(_mm256_loadu_ps(bp),      _mm256_loadu_ps(bm)),      acc0);
+      acc1 = _mm256_fmadd_ps(vc, _mm256_add_ps(_mm256_loadu_ps(bp + 8),  _mm256_loadu_ps(bm + 8)),  acc1);
+      acc2 = _mm256_fmadd_ps(vc, _mm256_add_ps(_mm256_loadu_ps(bp + 16), _mm256_loadu_ps(bm + 16)), acc2);
+      acc3 = _mm256_fmadd_ps(vc, _mm256_add_ps(_mm256_loadu_ps(bp + 24), _mm256_loadu_ps(bm + 24)), acc3);
+    }
+    _mm256_storeu_ps(out + t,      acc0);
+    _mm256_storeu_ps(out + t + 8,  acc1);
+    _mm256_storeu_ps(out + t + 16, acc2);
+    _mm256_storeu_ps(out + t + 24, acc3);
+  }
   for (; t + 8 <= n; t += 8)
   {
     __m256 acc = _mm256_mul_ps(half, _mm256_loadu_ps(base1 + t));
@@ -391,7 +466,7 @@ void HalfBandDown2x::process_split_piece(const float* even_in, const float* odd_
     for (int k = 0; k < M_; ++k)
     {
       const __m256 sum = _mm256_add_ps(_mm256_loadu_ps(b0 - (M_ - 1 - k)), _mm256_loadu_ps(b0 - (M_ + k)));
-      acc = _mm256_fmadd_ps(_mm256_set1_ps(cf[k]), sum, acc);
+      acc = _mm256_fmadd_ps(_mm256_broadcast_ss(cf + k), sum, acc);
     }
     _mm256_storeu_ps(out + t, acc);
   }
@@ -463,6 +538,28 @@ int HalfBandDown2x::process_interleaved(const float* in2x, int n_in, float* out)
       float* dst = out + produced;
 
       int t = 0;
+      for (; t + 32 <= n0; t += 32)
+      {
+        __m256 acc0 = _mm256_mul_ps(half, _mm256_loadu_ps(base1 + t));
+        __m256 acc1 = _mm256_mul_ps(half, _mm256_loadu_ps(base1 + t + 8));
+        __m256 acc2 = _mm256_mul_ps(half, _mm256_loadu_ps(base1 + t + 16));
+        __m256 acc3 = _mm256_mul_ps(half, _mm256_loadu_ps(base1 + t + 24));
+        const float* NAMTURBO_RESTRICT b0 = base0 + t;
+        for (int k = 0; k < M_; ++k)
+        {
+          const __m256 vc = _mm256_broadcast_ss(cf + k);
+          const float* bp = b0 - (M_ - 1 - k);
+          const float* bm = b0 - (M_ + k);
+          acc0 = _mm256_fmadd_ps(vc, _mm256_add_ps(_mm256_loadu_ps(bp),      _mm256_loadu_ps(bm)),      acc0);
+          acc1 = _mm256_fmadd_ps(vc, _mm256_add_ps(_mm256_loadu_ps(bp + 8),  _mm256_loadu_ps(bm + 8)),  acc1);
+          acc2 = _mm256_fmadd_ps(vc, _mm256_add_ps(_mm256_loadu_ps(bp + 16), _mm256_loadu_ps(bm + 16)), acc2);
+          acc3 = _mm256_fmadd_ps(vc, _mm256_add_ps(_mm256_loadu_ps(bp + 24), _mm256_loadu_ps(bm + 24)), acc3);
+        }
+        _mm256_storeu_ps(dst + t,      acc0);
+        _mm256_storeu_ps(dst + t + 8,  acc1);
+        _mm256_storeu_ps(dst + t + 16, acc2);
+        _mm256_storeu_ps(dst + t + 24, acc3);
+      }
       for (; t + 8 <= n0; t += 8)
       {
         __m256 acc = _mm256_mul_ps(half, _mm256_loadu_ps(base1 + t));
@@ -470,7 +567,7 @@ int HalfBandDown2x::process_interleaved(const float* in2x, int n_in, float* out)
         for (int k = 0; k < M_; ++k)
         {
           const __m256 sum = _mm256_add_ps(_mm256_loadu_ps(b0 - (M_ - 1 - k)), _mm256_loadu_ps(b0 - (M_ + k)));
-          acc = _mm256_fmadd_ps(_mm256_set1_ps(cf[k]), sum, acc);
+          acc = _mm256_fmadd_ps(_mm256_broadcast_ss(cf + k), sum, acc);
         }
         _mm256_storeu_ps(dst + t, acc);
       }
@@ -864,5 +961,35 @@ void RateConverter::to_host(const float* model, int m, float* host, int n)
     if (take < static_cast<std::size_t>(n))
       std::memset(host + take, 0, (static_cast<std::size_t>(n) - take) * sizeof(float));
   }
+}
+
+void convert_f64_to_f32_avx2(const double* NAMTURBO_RESTRICT src, float* NAMTURBO_RESTRICT dst, int n) noexcept
+{
+  int i = 0;
+  for (; i + 8 <= n; i += 8)
+  {
+    const __m128 lo = _mm256_cvtpd_ps(_mm256_loadu_pd(src + i));
+    const __m128 hi = _mm256_cvtpd_ps(_mm256_loadu_pd(src + i + 4));
+    _mm256_storeu_ps(dst + i, _mm256_insertf128_ps(_mm256_castps128_ps256(lo), hi, 1));
+  }
+  for (; i + 4 <= n; i += 4)
+    _mm_storeu_ps(dst + i, _mm256_cvtpd_ps(_mm256_loadu_pd(src + i)));
+  for (; i < n; ++i)
+    dst[i] = static_cast<float>(src[i]);
+}
+
+void convert_f32_to_f64_avx2(const float* NAMTURBO_RESTRICT src, double* NAMTURBO_RESTRICT dst, int n) noexcept
+{
+  int i = 0;
+  for (; i + 8 <= n; i += 8)
+  {
+    const __m256 v = _mm256_loadu_ps(src + i);
+    _mm256_storeu_pd(dst + i,     _mm256_cvtps_pd(_mm256_castps256_ps128(v)));
+    _mm256_storeu_pd(dst + i + 4, _mm256_cvtps_pd(_mm256_extractf128_ps(v, 1)));
+  }
+  for (; i + 4 <= n; i += 4)
+    _mm256_storeu_pd(dst + i, _mm256_cvtps_pd(_mm_loadu_ps(src + i)));
+  for (; i < n; ++i)
+    dst[i] = static_cast<double>(src[i]);
 }
 } // namespace namturbo

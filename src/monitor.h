@@ -89,13 +89,14 @@ private:
   // Load buckets: from 1e-4 upwards, each 5% wider than the one below; the last collects everything above.
   static constexpr double kLowest = 1e-4;
   static constexpr double kRatio = 1.05;
+  static constexpr double kInvLogRatio = 20.495932613337653; // 1.0 / ln(1.05)
   static constexpr int kBuckets = 400; // reaches 1e-4 * 1.05^400 = 3e4
 
   static int bucket_of(double load) noexcept
   {
     if (!(load > kLowest))
       return 0;
-    const int b = static_cast<int>(std::log(load / kLowest) / std::log(kRatio));
+    const int b = static_cast<int>(std::log(load * (1.0 / kLowest)) * kInvLogRatio);
     return std::min(b, kBuckets - 1);
   }
 
