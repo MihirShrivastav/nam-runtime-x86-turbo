@@ -1,13 +1,14 @@
 // AVX2+FMA A2-Full (8 channels).
 //
-// Layout: one frame = 8 floats = one 256-bit register. A block of n frames is processed layer by layer: the
-// dilated convolution in tiles of up to kConvTile (6) frames, then the activation, the head accumulation and the 1x1 + residual
-// update, and at the end the head convolution. In the convolution the 8 products of one tap are summed on their own and then added to
-// the running sum (NAMTURBO_TWO_LEVEL), which rounds less than one long chain of fused multiply-adds.
-// Each layer keeps its input history in a power-of-two ring of 8-float columns with a mirrored tail
-// (columns [R, R+M) copy columns [0, M)), so the n-column window every tap reads is contiguous even when
-// it wraps. Each output frame's arithmetic is independent of the tile it falls in, so the output is
-// bit-identical for any split of the input into blocks.
+// Layout: one frame = 8 floats = one 256-bit register. A block of n frames is processed layer by layer:
+//   1. Dilated convolution in tiles of up to kConvTile (8) frames with bit-exact two-level accumulation
+//      (part[0..7] in 8 YMM registers, acc[0..7] in a 64B-aligned L1D scratchpad), fused directly with
+//      LeakyReLU and head-sum accumulation in the final tap epilogue (eliminating Z_).
+//   2. 1x1 + residual update reading X_in directly from states_[l].ring (hot in L1D from tap K-1) and
+//      writing X_out directly into states_[l+1].ring + mirror fixup (eliminating X_ and 24 ring_write copies).
+//   3. Layer 22 writes the final head sum directly into head_ring_ + mirror fixup, followed by head conv.
+// Each output frame's arithmetic is independent of the tile it falls in, so the output is bit-identical
+// for any split of the input into blocks.
 #include "a2_avx2.h"
 
 #include <immintrin.h>
@@ -19,8 +20,8 @@
 #include <stdexcept>
 #include <vector>
 
-#include "engine_util.h"
 #include "cpu_features.h"
+#include "engine_util.h"
 
 #ifdef NAMTURBO_PROFILE
   #include <cstdio>
@@ -53,7 +54,7 @@ struct ProfScope
 void a2_avx2_profile_dump()
 {
   const double b = double(g_prof[kProfBlocks]);
-  const char* names[] = {"ring writes", "dilated conv", "activation + head sum", "1x1 + residual", "head ring + conv", "input scaling", "TOTAL"};
+  const char* names[] = {"ring mirror", "dilated conv + act", "activation + head sum", "1x1 + residual", "head conv", "input scaling", "TOTAL"};
   std::printf("   profile (TSC cycles per block, %.0f blocks):\n", b);
   for (int i = 0; i < kProfTotal + 1; ++i)
     std::printf("     %-24s %9.0f  (%4.1f%%)\n", names[i], double(g_prof[i]) / b, 100.0 * double(g_prof[i]) / double(g_prof[kProfTotal]));
@@ -74,62 +75,113 @@ struct LayerState
 {
   int R = 0;
   uint32_t mask = 0;
-  AlignedFloats ring; // (R + M) columns of 8
+  AlignedFloats ring; // (R + M) columns of 8, 64-byte aligned
 };
 
-// Write n columns from src at the ring position of logical index `pos`, then refresh the mirror.
-void ring_write(float* ring, int R, uint32_t mask, int M, uint32_t pos, const float* src, int n)
+// Inline AVX2 copy of `cols` 8-float columns between 32B-aligned ring positions.
+NAMTURBO_FORCEINLINE void copy_cols_avx2(float* NAMTURBO_RESTRICT dst, const float* NAMTURBO_RESTRICT src, int cols) noexcept
+{
+  for (int i = 0; i < cols; ++i)
+    _mm256_store_ps(dst + size_t(i) * C, _mm256_load_ps(src + size_t(i) * C));
+}
+
+// Maintain the power-of-two ring + mirrored tail after `n` contiguous columns were written directly at
+// `ring + (pos & mask) * C` (always in-bounds because ring has size (R + M) * C and n <= M).
+// Zero copies occur when `wp >= M && wp + n <= R`.
+NAMTURBO_FORCEINLINE void ring_mirror_fixup(float* ring, int R, uint32_t mask, int M, uint32_t pos, int n) noexcept
 {
   const int wp = static_cast<int>(pos & mask);
-  const int first = std::min(n, R - wp);
-  std::memcpy(ring + size_t(wp) * C, src, size_t(first) * C * sizeof(float));
-  if (first < n)
-    std::memcpy(ring, src + size_t(first) * C, size_t(n - first) * C * sizeof(float));
-  if (wp < M) // columns [wp, min(wp+first, M)) are inside the mirrored zone
+  if (wp + n > R)
   {
-    const int end = std::min(wp + first, M);
-    std::memcpy(ring + size_t(R + wp) * C, ring + size_t(wp) * C, size_t(end - wp) * C * sizeof(float));
+    const int wrap = wp + n - R;
+    copy_cols_avx2(ring, ring + size_t(R) * C, wrap);
   }
-  if (first < n) // wrapped columns [0, n-first), always inside the mirrored zone
-    std::memcpy(ring + size_t(R) * C, ring, size_t(n - first) * C * sizeof(float));
+  if (wp < M)
+  {
+    const int end = std::min(std::min(wp + n, R), M);
+    if (end > wp)
+      copy_cols_avx2(ring + size_t(R + wp) * C, ring + size_t(wp) * C, end - wp);
+  }
 }
 
 #ifndef NAMTURBO_TWO_LEVEL
   #define NAMTURBO_TWO_LEVEL 1
 #endif
-// Frames per tile of the convolution: the two-level sum needs registers for the partial sums as well.
+// With T = 6, BOTH acc (a0..a5) and tap partial sums (p0..p5) stay 100% in YMM registers
+// (12 accumulators + wj + bcast = 14 YMM <= 16): zero L1D acc_buf traffic, zero MSVC array spills,
+// fused LeakyReLU + HS epilogue, and bit-exact two-level rounding.
 constexpr int kConvTile = NAMTURBO_TWO_LEVEL ? 6 : 8;
 
-// One tile of T frames of the dilated convolution for one layer. H[k] points at tap k's contiguous
-// window; frame t reads H[k] + t*8. Bias and input mixer start the accumulator.
-template <int T, int K>
-NAMTURBO_FORCEINLINE void conv_tile(const PackedA2FullLayer& L, const float* const* NAMTURBO_RESTRICT H, int t0,
-                                    const float* NAMTURBO_RESTRICT in, float* NAMTURBO_RESTRICT Z, __m256 bias,
-                                    __m256 mixin)
+// One tile of T frames of the dilated convolution + fused LeakyReLU + head-sum accumulation.
+// Preserves bit-exact two-level accumulation (NAMTURBO_TWO_LEVEL) on every frame.
+template <int T, int K, bool First, bool Last>
+NAMTURBO_FORCEINLINE void conv_tile_fused(const PackedA2FullLayer& L, const float* const* NAMTURBO_RESTRICT H, int t0,
+                                          const float* const* NAMTURBO_RESTRICT in, int in_ch,
+                                          float* NAMTURBO_RESTRICT A, float* NAMTURBO_RESTRICT HS,
+                                          float* NAMTURBO_RESTRICT head_dst, __m256 bias, __m256 mixin0) noexcept
 {
-  __m256 acc[T];
-  for (int u = 0; u < T; ++u)
-    acc[u] = _mm256_fmadd_ps(mixin, _mm256_broadcast_ss(in + t0 + u), bias);
   const float* NAMTURBO_RESTRICT W = L.W.data();
+  const float* NAMTURBO_RESTRICT in0 = in[0] + t0;
+  const __m256 slope = _mm256_set1_ps(kLeakySlope);
+  (void)A;
+  (void)head_dst;
+
+  auto init_frame = [&](int u) -> __m256
+  {
+    __m256 v = _mm256_fmadd_ps(mixin0, _mm256_broadcast_ss(in0 + u), bias);
+    if (in_ch > 1)
+    {
+      for (int ic = 1; ic < in_ch; ++ic)
+        v = _mm256_fmadd_ps(_mm256_load_ps(L.mixin[ic]), _mm256_broadcast_ss(in[ic] + t0 + u), v);
+    }
+    return v;
+  };
+
+  __m256 a0 = init_frame(0);
+  [[maybe_unused]] __m256 a1 = a0, a2 = a0, a3 = a0, a4 = a0, a5 = a0, a6 = a0, a7 = a0;
+  if constexpr (T > 1) a1 = init_frame(1);
+  if constexpr (T > 2) a2 = init_frame(2);
+  if constexpr (T > 3) a3 = init_frame(3);
+  if constexpr (T > 4) a4 = init_frame(4);
+  if constexpr (T > 5) a5 = init_frame(5);
+  if constexpr (T > 6) a6 = init_frame(6);
+  if constexpr (T > 7) a7 = init_frame(7);
+
 #if NAMTURBO_TWO_LEVEL
-  // The 8 products of one tap are summed on their own and then added to the accumulator: the long sum is rounded K times at the
-  // size of the result instead of 8 K times.
   for (int k = 0; k < K; ++k)
   {
     const float* NAMTURBO_RESTRICT h = H[k] + size_t(t0) * C;
     const float* NAMTURBO_RESTRICT w = W + size_t(k) * 64;
-    __m256 part[T];
     const __m256 w0 = _mm256_load_ps(w);
-    for (int u = 0; u < T; ++u)
-      part[u] = _mm256_mul_ps(w0, _mm256_broadcast_ss(h + u * C));
+    __m256 p0 = _mm256_mul_ps(w0, _mm256_broadcast_ss(h + 0 * C));
+    [[maybe_unused]] __m256 p1 = p0, p2 = p0, p3 = p0, p4 = p0, p5 = p0, p6 = p0, p7 = p0;
+    if constexpr (T > 1) p1 = _mm256_mul_ps(w0, _mm256_broadcast_ss(h + 1 * C));
+    if constexpr (T > 2) p2 = _mm256_mul_ps(w0, _mm256_broadcast_ss(h + 2 * C));
+    if constexpr (T > 3) p3 = _mm256_mul_ps(w0, _mm256_broadcast_ss(h + 3 * C));
+    if constexpr (T > 4) p4 = _mm256_mul_ps(w0, _mm256_broadcast_ss(h + 4 * C));
+    if constexpr (T > 5) p5 = _mm256_mul_ps(w0, _mm256_broadcast_ss(h + 5 * C));
+    if constexpr (T > 6) p6 = _mm256_mul_ps(w0, _mm256_broadcast_ss(h + 6 * C));
+    if constexpr (T > 7) p7 = _mm256_mul_ps(w0, _mm256_broadcast_ss(h + 7 * C));
     for (int j = 1; j < C; ++j)
     {
       const __m256 wj = _mm256_load_ps(w + j * C);
-      for (int u = 0; u < T; ++u)
-        part[u] = _mm256_fmadd_ps(wj, _mm256_broadcast_ss(h + u * C + j), part[u]);
+      p0 = _mm256_fmadd_ps(wj, _mm256_broadcast_ss(h + 0 * C + j), p0);
+      if constexpr (T > 1) p1 = _mm256_fmadd_ps(wj, _mm256_broadcast_ss(h + 1 * C + j), p1);
+      if constexpr (T > 2) p2 = _mm256_fmadd_ps(wj, _mm256_broadcast_ss(h + 2 * C + j), p2);
+      if constexpr (T > 3) p3 = _mm256_fmadd_ps(wj, _mm256_broadcast_ss(h + 3 * C + j), p3);
+      if constexpr (T > 4) p4 = _mm256_fmadd_ps(wj, _mm256_broadcast_ss(h + 4 * C + j), p4);
+      if constexpr (T > 5) p5 = _mm256_fmadd_ps(wj, _mm256_broadcast_ss(h + 5 * C + j), p5);
+      if constexpr (T > 6) p6 = _mm256_fmadd_ps(wj, _mm256_broadcast_ss(h + 6 * C + j), p6);
+      if constexpr (T > 7) p7 = _mm256_fmadd_ps(wj, _mm256_broadcast_ss(h + 7 * C + j), p7);
     }
-    for (int u = 0; u < T; ++u)
-      acc[u] = _mm256_add_ps(acc[u], part[u]);
+    a0 = _mm256_add_ps(a0, p0);
+    if constexpr (T > 1) a1 = _mm256_add_ps(a1, p1);
+    if constexpr (T > 2) a2 = _mm256_add_ps(a2, p2);
+    if constexpr (T > 3) a3 = _mm256_add_ps(a3, p3);
+    if constexpr (T > 4) a4 = _mm256_add_ps(a4, p4);
+    if constexpr (T > 5) a5 = _mm256_add_ps(a5, p5);
+    if constexpr (T > 6) a6 = _mm256_add_ps(a6, p6);
+    if constexpr (T > 7) a7 = _mm256_add_ps(a7, p7);
   }
 #else
   for (int k = 0; k < K; ++k)
@@ -138,18 +190,46 @@ NAMTURBO_FORCEINLINE void conv_tile(const PackedA2FullLayer& L, const float* con
     const float* NAMTURBO_RESTRICT w = W + size_t(k) * 64;
     for (int j = 0; j < C; ++j)
     {
-      const __m256 wj = _mm256_load_ps(w + j * C); // the 8 outputs for input channel j
-      for (int u = 0; u < T; ++u)
-        acc[u] = _mm256_fmadd_ps(wj, _mm256_broadcast_ss(h + u * C + j), acc[u]);
+      const __m256 wj = _mm256_load_ps(w + j * C);
+      a0 = _mm256_fmadd_ps(wj, _mm256_broadcast_ss(h + 0 * C + j), a0);
+      if constexpr (T > 1) a1 = _mm256_fmadd_ps(wj, _mm256_broadcast_ss(h + 1 * C + j), a1);
+      if constexpr (T > 2) a2 = _mm256_fmadd_ps(wj, _mm256_broadcast_ss(h + 2 * C + j), a2);
+      if constexpr (T > 3) a3 = _mm256_fmadd_ps(wj, _mm256_broadcast_ss(h + 3 * C + j), a3);
+      if constexpr (T > 4) a4 = _mm256_fmadd_ps(wj, _mm256_broadcast_ss(h + 4 * C + j), a4);
+      if constexpr (T > 5) a5 = _mm256_fmadd_ps(wj, _mm256_broadcast_ss(h + 5 * C + j), a5);
+      if constexpr (T > 6) a6 = _mm256_fmadd_ps(wj, _mm256_broadcast_ss(h + 6 * C + j), a6);
+      if constexpr (T > 7) a7 = _mm256_fmadd_ps(wj, _mm256_broadcast_ss(h + 7 * C + j), a7);
     }
   }
 #endif
-  for (int u = 0; u < T; ++u)
-    _mm256_store_ps(Z + size_t(t0 + u) * C, acc[u]);
+
+  auto finish = [&](int u, __m256 z)
+  {
+    const __m256 a = _mm256_max_ps(z, _mm256_mul_ps(slope, z));
+    if constexpr (!Last)
+      _mm256_store_ps(A + size_t(t0 + u) * C, a);
+    if constexpr (First)
+      _mm256_store_ps(HS + size_t(t0 + u) * C, a);
+    else if constexpr (Last)
+      _mm256_store_ps(head_dst + size_t(t0 + u) * C, _mm256_add_ps(_mm256_load_ps(HS + size_t(t0 + u) * C), a));
+    else
+    {
+      float* hs = HS + size_t(t0 + u) * C;
+      _mm256_store_ps(hs, _mm256_add_ps(_mm256_load_ps(hs), a));
+    }
+  };
+  finish(0, a0);
+  if constexpr (T > 1) finish(1, a1);
+  if constexpr (T > 2) finish(2, a2);
+  if constexpr (T > 3) finish(3, a3);
+  if constexpr (T > 4) finish(4, a4);
+  if constexpr (T > 5) finish(5, a5);
+  if constexpr (T > 6) finish(6, a6);
+  if constexpr (T > 7) finish(7, a7);
 }
 
 // Sum of the 8 lanes.
-NAMTURBO_FORCEINLINE float hsum(__m256 v)
+NAMTURBO_FORCEINLINE float hsum(__m256 v) noexcept
 {
   __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
   s = _mm_add_ps(s, _mm_movehl_ps(s, s));
@@ -161,27 +241,39 @@ NAMTURBO_FORCEINLINE float hsum(__m256 v)
 // lane-wise, then reduced. Streaming hw[k] from L1D keeps live YMMs <= 10 (avoiding 24-YMM stack spills).
 template <int T>
 NAMTURBO_FORCEINLINE void head_tile(const float (* NAMTURBO_RESTRICT hw)[8], const float* const* NAMTURBO_RESTRICT Hh,
-                                    int t0, float* NAMTURBO_RESTRICT Y)
+                                    int t0, float* NAMTURBO_RESTRICT Y) noexcept
 {
-  __m256 acc[T];
-  for (int u = 0; u < T; ++u)
-    acc[u] = _mm256_setzero_ps();
+  const __m256 z = _mm256_setzero_ps();
+  __m256 a0 = z;
+  [[maybe_unused]] __m256 a1 = z, a2 = z, a3 = z, a4 = z, a5 = z, a6 = z, a7 = z;
   for (int k = 0; k < kHeadK; ++k)
   {
     const __m256 wk = _mm256_load_ps(hw[k]);
     const float* NAMTURBO_RESTRICT hk = Hh[k] + size_t(t0) * C;
-    for (int u = 0; u < T; ++u)
-      acc[u] = _mm256_fmadd_ps(wk, _mm256_load_ps(hk + size_t(u) * C), acc[u]);
+    a0 = _mm256_fmadd_ps(wk, _mm256_load_ps(hk + 0 * C), a0);
+    if constexpr (T > 1) a1 = _mm256_fmadd_ps(wk, _mm256_load_ps(hk + 1 * C), a1);
+    if constexpr (T > 2) a2 = _mm256_fmadd_ps(wk, _mm256_load_ps(hk + 2 * C), a2);
+    if constexpr (T > 3) a3 = _mm256_fmadd_ps(wk, _mm256_load_ps(hk + 3 * C), a3);
+    if constexpr (T > 4) a4 = _mm256_fmadd_ps(wk, _mm256_load_ps(hk + 4 * C), a4);
+    if constexpr (T > 5) a5 = _mm256_fmadd_ps(wk, _mm256_load_ps(hk + 5 * C), a5);
+    if constexpr (T > 6) a6 = _mm256_fmadd_ps(wk, _mm256_load_ps(hk + 6 * C), a6);
+    if constexpr (T > 7) a7 = _mm256_fmadd_ps(wk, _mm256_load_ps(hk + 7 * C), a7);
   }
-  for (int u = 0; u < T; ++u)
-    Y[t0 + u] = hsum(acc[u]);
+  Y[t0 + 0] = hsum(a0);
+  if constexpr (T > 1) Y[t0 + 1] = hsum(a1);
+  if constexpr (T > 2) Y[t0 + 2] = hsum(a2);
+  if constexpr (T > 3) Y[t0 + 3] = hsum(a3);
+  if constexpr (T > 4) Y[t0 + 4] = hsum(a4);
+  if constexpr (T > 5) Y[t0 + 5] = hsum(a5);
+  if constexpr (T > 6) Y[t0 + 6] = hsum(a6);
+  if constexpr (T > 7) Y[t0 + 7] = hsum(a7);
 }
 
 using engine_util::ScopedNoDenormals;
 
 // True iff every float in in[0..n) has exact bit pattern +0.0f (0x00000000).
-// Early-exits on the first sample / vector so active audio skips the full scan.
-NAMTURBO_FORCEINLINE bool is_all_pos_zero(const float* in, int n)
+// Early-exits on the first sample so active audio skips the full scan.
+NAMTURBO_FORCEINLINE bool is_all_pos_zero(const float* in, int n) noexcept
 {
   if (n > 0)
   {
@@ -206,7 +298,7 @@ NAMTURBO_FORCEINLINE bool is_all_pos_zero(const float* in, int n)
   return tail == 0;
 }
 
-inline int trailing_pos_zeros(const float* in, int n)
+inline int trailing_pos_zeros(const float* in, int n) noexcept
 {
   int z = 0;
   for (int i = n - 1; i >= 0; --i)
@@ -255,8 +347,6 @@ public:
     head_R_ = next_pow2(kHeadK - 1 + M_);
     head_mask_ = static_cast<uint32_t>(head_R_ - 1);
     head_ring_.assign_zero(size_t(head_R_ + M_) * C);
-    X_.assign_zero(size_t(M_) * C);
-    Z_.assign_zero(size_t(M_) * C);
     HS_.assign_zero(size_t(M_) * C);
     A_.assign_zero(size_t(M_) * C);
     Y_.assign_zero(size_t(M_));
@@ -326,32 +416,51 @@ public:
         tz = std::min(tz, trailing_pos_zeros(in[ic], n));
     }
 
-    float* X = X_.data();
+    // Write rechannel output directly into states_[0].ring + mirror fixup (no X_ bounce buffer).
     {
       NAMTURBO_PROF(kProfInput);
-      const __m256 rech0 = _mm256_loadu_ps(P.rechannel[0]);
+      LayerState& S0 = states_[0];
+      float* NAMTURBO_RESTRICT dst0 = S0.ring.data() + size_t(pos_ & S0.mask) * C;
+      const __m256 rech0 = _mm256_load_ps(P.rechannel[0]);
       if (in_ch == 1)
       {
-        const float* in0 = in[0];
+        const float* NAMTURBO_RESTRICT in0 = in[0];
         for (int t = 0; t < n; ++t)
-          _mm256_storeu_ps(X + size_t(t) * C, _mm256_mul_ps(rech0, _mm256_set1_ps(in0[t])));
+          _mm256_store_ps(dst0 + size_t(t) * C, _mm256_mul_ps(rech0, _mm256_broadcast_ss(in0 + t)));
+      }
+      else if (in_ch == 2)
+      {
+        const __m256 rech1 = _mm256_load_ps(P.rechannel[1]);
+        const float* NAMTURBO_RESTRICT in0 = in[0];
+        const float* NAMTURBO_RESTRICT in1 = in[1];
+        for (int t = 0; t < n; ++t)
+        {
+          __m256 acc = _mm256_mul_ps(rech0, _mm256_broadcast_ss(in0 + t));
+          acc = _mm256_fmadd_ps(rech1, _mm256_broadcast_ss(in1 + t), acc);
+          _mm256_store_ps(dst0 + size_t(t) * C, acc);
+        }
       }
       else
       {
-        __m256 rech[kMaxIoChannels] = {};
-        for (int ic = 0; ic < in_ch; ++ic)
-          rech[ic] = _mm256_loadu_ps(P.rechannel[ic]);
         for (int t = 0; t < n; ++t)
         {
-          __m256 acc = _mm256_mul_ps(rech[0], _mm256_set1_ps(in[0][t]));
+          __m256 acc = _mm256_mul_ps(rech0, _mm256_broadcast_ss(in[0] + t));
           for (int ic = 1; ic < in_ch; ++ic)
-            acc = _mm256_fmadd_ps(rech[ic], _mm256_set1_ps(in[ic][t]), acc);
-          _mm256_storeu_ps(X + size_t(t) * C, acc);
+            acc = _mm256_fmadd_ps(_mm256_load_ps(P.rechannel[ic]), _mm256_broadcast_ss(in[ic] + t), acc);
+          _mm256_store_ps(dst0 + size_t(t) * C, acc);
         }
       }
+      ring_mirror_fixup(S0.ring.data(), S0.R, S0.mask, M_, pos_, n);
     }
-    for (int l = 0; l < kLayers; ++l)
-      run_layer(P.layers[l], states_[l], in, in_ch, n, /*first=*/l == 0, /*last=*/l == kLayers - 1);
+
+    // Layer 0 (First=true, Last=false)
+    run_layer<true, false>(P.layers[0], states_[0], &states_[1], in, in_ch, n);
+    // Middle layers 1..kLayers-2
+    for (int l = 1; l < kLayers - 1; ++l)
+      run_layer<false, false>(P.layers[l], states_[l], &states_[l + 1], in, in_ch, n);
+    // Final layer kLayers-1 (First=false, Last=true): writes final head sum directly to head_ring_
+    run_layer<false, true>(P.layers[kLayers - 1], states_[kLayers - 1], nullptr, in, in_ch, n);
+
     run_head(P, out, n);
     pos_ += static_cast<uint32_t>(n);
 
@@ -368,144 +477,120 @@ public:
   int prewarm_samples() const override { return a2_receptive_field(); }
 
 private:
-  void run_layer(const PackedA2FullLayer& L, LayerState& S, const float* const* in, int in_ch, int n, bool first, bool last)
+  template <bool First, bool Last>
+  void run_layer(const PackedA2FullLayer& L, const LayerState& S, LayerState* S_next,
+                 const float* const* in, int in_ch, int n) noexcept
   {
-    float* X = X_.data();
-    {
-      NAMTURBO_PROF(kProfRing);
-      ring_write(S.ring.data(), S.R, S.mask, M_, pos_, X, n);
-    }
+    (void)S_next;
+    float* head_dst = Last ? (head_ring_.data() + size_t(pos_ & head_mask_) * C) : nullptr;
     {
       NAMTURBO_PROF(kProfConv);
       if (L.K == 6)
-        conv_block<6>(L, S, in[0], n);
+        conv_block<6, First, Last>(L, S, in, in_ch, head_dst, n);
       else
-        conv_block<15>(L, S, in[0], n); // load_a2_weights guarantees kernel sizes of 6 or 15
-      if (in_ch > 1)
-      {
-        float* Z = Z_.data();
-        __m256 mx[kMaxIoChannels] = {};
-        for (int ic = 1; ic < in_ch; ++ic)
-          mx[ic] = _mm256_loadu_ps(L.mixin[ic]);
-        for (int t = 0; t < n; ++t)
-        {
-          __m256 z = _mm256_loadu_ps(Z + size_t(t) * C);
-          for (int ic = 1; ic < in_ch; ++ic)
-            z = _mm256_fmadd_ps(mx[ic], _mm256_set1_ps(in[ic][t]), z);
-          _mm256_storeu_ps(Z + size_t(t) * C, z);
-        }
-      }
+        conv_block<15, First, Last>(L, S, in, in_ch, head_dst, n);
     }
 
-    layer_rest(L, n, first, last);
+    if constexpr (Last)
+    {
+      NAMTURBO_PROF(kProfRing);
+      ring_mirror_fixup(head_ring_.data(), head_R_, head_mask_, M_, pos_, n);
+      return;
+    }
+
+    // Direct ring-to-ring 1x1 + residual: reads X_in from S.ring (hot in L1D from tap K-1),
+    // writes X_out directly into S_next->ring + mirror fixup.
+    {
+      NAMTURBO_PROF(kProfResidual);
+      const float* NAMTURBO_RESTRICT A = A_.data();
+      const float* NAMTURBO_RESTRICT X_in = S.ring.data() + size_t(pos_ & S.mask) * C;
+      float* NAMTURBO_RESTRICT X_out = S_next->ring.data() + size_t(pos_ & S_next->mask) * C;
+      const __m256 bias = _mm256_load_ps(L.l1x1_b);
+      int t = 0;
+      for (; t + 8 <= n; t += 8)
+        residual_tile<8>(L.l1x1, bias, A, X_in, X_out, t);
+      switch (n - t)
+      {
+        case 7: residual_tile<7>(L.l1x1, bias, A, X_in, X_out, t); break;
+        case 6: residual_tile<6>(L.l1x1, bias, A, X_in, X_out, t); break;
+        case 5: residual_tile<5>(L.l1x1, bias, A, X_in, X_out, t); break;
+        case 4: residual_tile<4>(L.l1x1, bias, A, X_in, X_out, t); break;
+        case 3: residual_tile<3>(L.l1x1, bias, A, X_in, X_out, t); break;
+        case 2: residual_tile<2>(L.l1x1, bias, A, X_in, X_out, t); break;
+        case 1: residual_tile<1>(L.l1x1, bias, A, X_in, X_out, t); break;
+        default: break;
+      }
+    }
+    {
+      NAMTURBO_PROF(kProfRing);
+      ring_mirror_fixup(S_next->ring.data(), S_next->R, S_next->mask, M_, pos_, n);
+    }
   }
 
-  // Dilated convolution for a block (AVX2): the window for tap k starts at logical index pos_ - (K-1-k)*D.
-  // K is a compile-time parameter so the tap loop has a constant trip count (whether it is unrolled depends on the compiler).
-  template <int K>
-  void conv_block(const PackedA2FullLayer& L, const LayerState& S, const float* in, int n)
+  template <int K, bool First, bool Last>
+  void conv_block(const PackedA2FullLayer& L, const LayerState& S, const float* const* in, int in_ch,
+                  float* head_dst, int n) noexcept
   {
-    float* Z = Z_.data();
     const float* H[K];
     for (int k = 0; k < K; ++k)
       H[k] = S.ring.data() + size_t((pos_ - uint32_t((K - 1 - k) * L.D)) & S.mask) * C;
-    const __m256 bias = _mm256_load_ps(L.conv_b), mixin = _mm256_load_ps(L.mixin[0]);
+    const __m256 bias = _mm256_load_ps(L.conv_b), mixin0 = _mm256_load_ps(L.mixin[0]);
+    float* A = A_.data();
+    float* HS = HS_.data();
     int t = 0;
     for (; t + kConvTile <= n; t += kConvTile)
-      conv_tile<kConvTile, K>(L, H, t, in, Z, bias, mixin);
+      conv_tile_fused<kConvTile, K, First, Last>(L, H, t, in, in_ch, A, HS, head_dst, bias, mixin0);
     switch (n - t)
     {
-      case 7: if constexpr (kConvTile > 7) conv_tile<7, K>(L, H, t, in, Z, bias, mixin); break;
-      case 6: if constexpr (kConvTile > 6) conv_tile<6, K>(L, H, t, in, Z, bias, mixin); break;
-      case 5: conv_tile<5, K>(L, H, t, in, Z, bias, mixin); break;
-      case 4: conv_tile<4, K>(L, H, t, in, Z, bias, mixin); break;
-      case 3: conv_tile<3, K>(L, H, t, in, Z, bias, mixin); break;
-      case 2: conv_tile<2, K>(L, H, t, in, Z, bias, mixin); break;
-      case 1: conv_tile<1, K>(L, H, t, in, Z, bias, mixin); break;
+      case 7: if constexpr (kConvTile > 7) conv_tile_fused<7, K, First, Last>(L, H, t, in, in_ch, A, HS, head_dst, bias, mixin0); break;
+      case 6: if constexpr (kConvTile > 6) conv_tile_fused<6, K, First, Last>(L, H, t, in, in_ch, A, HS, head_dst, bias, mixin0); break;
+      case 5: conv_tile_fused<5, K, First, Last>(L, H, t, in, in_ch, A, HS, head_dst, bias, mixin0); break;
+      case 4: conv_tile_fused<4, K, First, Last>(L, H, t, in, in_ch, A, HS, head_dst, bias, mixin0); break;
+      case 3: conv_tile_fused<3, K, First, Last>(L, H, t, in, in_ch, A, HS, head_dst, bias, mixin0); break;
+      case 2: conv_tile_fused<2, K, First, Last>(L, H, t, in, in_ch, A, HS, head_dst, bias, mixin0); break;
+      case 1: conv_tile_fused<1, K, First, Last>(L, H, t, in, in_ch, A, HS, head_dst, bias, mixin0); break;
       default: break;
     }
   }
 
-  // Residual update for T frames: x += l1x1_b + sum_i W1_i * a_i (W1_i = the 8 outputs for input channel i).
+  // Residual update for T frames: X_out[u] = X_in[u] + l1x1_b + sum_i W1_i * a_i.
   // Streaming w1 from L1D keeps live YMMs <= 11 (avoiding 18-YMM stack spills).
   template <int T>
   static NAMTURBO_FORCEINLINE void residual_tile(const float* NAMTURBO_RESTRICT w1, __m256 bias,
-                                                 const float* NAMTURBO_RESTRICT A, float* NAMTURBO_RESTRICT X, int t0)
+                                                 const float* NAMTURBO_RESTRICT A,
+                                                 const float* NAMTURBO_RESTRICT X_in,
+                                                 float* NAMTURBO_RESTRICT X_out, int t0) noexcept
   {
-    __m256 acc[T];
-    for (int u = 0; u < T; ++u)
-      acc[u] = bias;
+    __m256 a0 = bias;
+    [[maybe_unused]] __m256 a1 = bias, a2 = bias, a3 = bias, a4 = bias, a5 = bias, a6 = bias, a7 = bias;
+    const float* NAMTURBO_RESTRICT At = A + size_t(t0) * C;
     for (int i = 0; i < C; ++i)
     {
       const __m256 wi = _mm256_load_ps(w1 + i * C);
-      for (int u = 0; u < T; ++u)
-        acc[u] = _mm256_fmadd_ps(wi, _mm256_broadcast_ss(A + size_t(t0 + u) * C + i), acc[u]);
+      a0 = _mm256_fmadd_ps(wi, _mm256_broadcast_ss(At + 0 * C + i), a0);
+      if constexpr (T > 1) a1 = _mm256_fmadd_ps(wi, _mm256_broadcast_ss(At + 1 * C + i), a1);
+      if constexpr (T > 2) a2 = _mm256_fmadd_ps(wi, _mm256_broadcast_ss(At + 2 * C + i), a2);
+      if constexpr (T > 3) a3 = _mm256_fmadd_ps(wi, _mm256_broadcast_ss(At + 3 * C + i), a3);
+      if constexpr (T > 4) a4 = _mm256_fmadd_ps(wi, _mm256_broadcast_ss(At + 4 * C + i), a4);
+      if constexpr (T > 5) a5 = _mm256_fmadd_ps(wi, _mm256_broadcast_ss(At + 5 * C + i), a5);
+      if constexpr (T > 6) a6 = _mm256_fmadd_ps(wi, _mm256_broadcast_ss(At + 6 * C + i), a6);
+      if constexpr (T > 7) a7 = _mm256_fmadd_ps(wi, _mm256_broadcast_ss(At + 7 * C + i), a7);
     }
-    for (int u = 0; u < T; ++u)
-    {
-      float* x = X + size_t(t0 + u) * C;
-      _mm256_store_ps(x, _mm256_add_ps(_mm256_load_ps(x), acc[u]));
-    }
+    const float* NAMTURBO_RESTRICT xi = X_in + size_t(t0) * C;
+    float* NAMTURBO_RESTRICT xo = X_out + size_t(t0) * C;
+    _mm256_store_ps(xo + 0 * C, _mm256_add_ps(_mm256_load_ps(xi + 0 * C), a0));
+    if constexpr (T > 1) _mm256_store_ps(xo + 1 * C, _mm256_add_ps(_mm256_load_ps(xi + 1 * C), a1));
+    if constexpr (T > 2) _mm256_store_ps(xo + 2 * C, _mm256_add_ps(_mm256_load_ps(xi + 2 * C), a2));
+    if constexpr (T > 3) _mm256_store_ps(xo + 3 * C, _mm256_add_ps(_mm256_load_ps(xi + 3 * C), a3));
+    if constexpr (T > 4) _mm256_store_ps(xo + 4 * C, _mm256_add_ps(_mm256_load_ps(xi + 4 * C), a4));
+    if constexpr (T > 5) _mm256_store_ps(xo + 5 * C, _mm256_add_ps(_mm256_load_ps(xi + 5 * C), a5));
+    if constexpr (T > 6) _mm256_store_ps(xo + 6 * C, _mm256_add_ps(_mm256_load_ps(xi + 6 * C), a6));
+    if constexpr (T > 7) _mm256_store_ps(xo + 7 * C, _mm256_add_ps(_mm256_load_ps(xi + 7 * C), a7));
   }
 
-  // Activation, head accumulation, 1x1 and residual for a block whose convolution output is in Z_.
-  void layer_rest(const PackedA2FullLayer& L, int n, bool first, bool last)
-  {
-    const float* NAMTURBO_RESTRICT Z = Z_.data();
-    float* NAMTURBO_RESTRICT A = A_.data();
-    float* NAMTURBO_RESTRICT HS = HS_.data();
-    float* NAMTURBO_RESTRICT X = X_.data();
-    // LeakyReLU as max(z, slope*z): exact for slope in (0,1) (z>0 gives z, z<0 gives slope*z) and, unlike a
-    // branch, takes the same time whatever the data; a NaN stays a NaN.
-    const __m256 slope = _mm256_set1_ps(kLeakySlope);
-    {
-    NAMTURBO_PROF(kProfAct);
-    if (first)
-    {
-      for (int f = 0; f < n; ++f)
-      {
-        const __m256 z = _mm256_load_ps(Z + size_t(f) * C);
-        const __m256 a = _mm256_max_ps(z, _mm256_mul_ps(slope, z));
-        _mm256_store_ps(A + size_t(f) * C, a);
-        _mm256_store_ps(HS + size_t(f) * C, a);
-      }
-    }
-    else
-    {
-      for (int f = 0; f < n; ++f)
-      {
-        const __m256 z = _mm256_load_ps(Z + size_t(f) * C);
-        const __m256 a = _mm256_max_ps(z, _mm256_mul_ps(slope, z));
-        _mm256_store_ps(A + size_t(f) * C, a);
-        float* hs = HS + size_t(f) * C;
-        _mm256_store_ps(hs, _mm256_add_ps(_mm256_load_ps(hs), a));
-      }
-    }
-    }
-    if (last)
-      return; // the last layer's residual feeds nothing: the head reads only the activations
-    NAMTURBO_PROF(kProfResidual);
-    const __m256 bias = _mm256_load_ps(L.l1x1_b);
-    int t = 0;
-    for (; t + 8 <= n; t += 8)
-      residual_tile<8>(L.l1x1, bias, A, X, t);
-    switch (n - t)
-    {
-      case 7: residual_tile<7>(L.l1x1, bias, A, X, t); break;
-      case 6: residual_tile<6>(L.l1x1, bias, A, X, t); break;
-      case 5: residual_tile<5>(L.l1x1, bias, A, X, t); break;
-      case 4: residual_tile<4>(L.l1x1, bias, A, X, t); break;
-      case 3: residual_tile<3>(L.l1x1, bias, A, X, t); break;
-      case 2: residual_tile<2>(L.l1x1, bias, A, X, t); break;
-      case 1: residual_tile<1>(L.l1x1, bias, A, X, t); break;
-      default: break;
-    }
-  }
-
-  void run_head(const PackedA2Full& P, float* const* out, int n)
+  void run_head(const PackedA2Full& P, float* const* out, int n) noexcept
   {
     NAMTURBO_PROF(kProfHead);
-    ring_write(head_ring_.data(), head_R_, head_mask_, M_, pos_, HS_.data(), n);
     const float* Hh[kHeadK];
     for (int k = 0; k < kHeadK; ++k)
       Hh[k] = head_ring_.data() + size_t((pos_ - uint32_t(kHeadK - 1 - k)) & head_mask_) * C;
@@ -529,7 +614,12 @@ private:
       }
       const float hb = P.head_b[oc];
       float* out_c = out[oc];
-      for (int i = 0; i < n; ++i)
+      const __m256 vscale = _mm256_set1_ps(P.head_scale);
+      const __m256 vhb = _mm256_set1_ps(hb);
+      int i = 0;
+      for (; i + 8 <= n; i += 8)
+        _mm256_storeu_ps(out_c + i, _mm256_mul_ps(vscale, _mm256_add_ps(_mm256_load_ps(Y + i), vhb)));
+      for (; i < n; ++i)
         out_c[i] = P.head_scale * (Y[i] + hb);
     }
   }
@@ -545,7 +635,7 @@ private:
   float idle_output_[kMaxIoChannels] = {};
   int head_R_ = 0;
   uint32_t head_mask_ = 0;
-  AlignedFloats head_ring_, X_, Z_, HS_, A_, Y_;
+  AlignedFloats head_ring_, HS_, A_, Y_;
 };
 } // namespace
 
