@@ -1,7 +1,10 @@
 #include "linear_engine.h"
+#include "arch.h"
 #include "engine_util.h"
 
-#include <immintrin.h>
+#if defined(NAMTURBO_ARCH_X86)
+  #include <immintrin.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -28,8 +31,9 @@ NAMTURBO_FORCEINLINE void fir_direct_avx2(const float* NAMTURBO_RESTRICT h_rev, 
                                           const float* NAMTURBO_RESTRICT x_base, float* NAMTURBO_RESTRICT out,
                                           int n, float bias, const float* NAMTURBO_RESTRICT tail, bool accumulate) noexcept
 {
-  const __m256 vbias = _mm256_set1_ps(bias);
   int i = 0;
+#if defined(NAMTURBO_ARCH_X86)
+  const __m256 vbias = _mm256_set1_ps(bias);
 
   for (; i + 32 <= n; i += 32)
   {
@@ -99,6 +103,7 @@ NAMTURBO_FORCEINLINE void fir_direct_avx2(const float* NAMTURBO_RESTRICT h_rev, 
       a0 = _mm256_fmadd_ps(_mm256_broadcast_ss(h_rev + k), _mm256_loadu_ps(xi + k), a0);
     _mm256_storeu_ps(out + i, a0);
   }
+#endif
 
   for (; i < n; ++i)
   {
@@ -117,9 +122,10 @@ NAMTURBO_FORCEINLINE void fir_direct_1to2_avx2(const float* NAMTURBO_RESTRICT h0
                                                int n, float bias0, float bias1,
                                                const float* NAMTURBO_RESTRICT tail0, const float* NAMTURBO_RESTRICT tail1) noexcept
 {
+  int i = 0;
+#if defined(NAMTURBO_ARCH_X86)
   const __m256 vb0 = _mm256_set1_ps(bias0);
   const __m256 vb1 = _mm256_set1_ps(bias1);
-  int i = 0;
 
   for (; i + 16 <= n; i += 16)
   {
@@ -167,6 +173,7 @@ NAMTURBO_FORCEINLINE void fir_direct_1to2_avx2(const float* NAMTURBO_RESTRICT h0
     _mm256_storeu_ps(out0 + i, l0);
     _mm256_storeu_ps(out1 + i, r0);
   }
+#endif
 
   for (; i < n; ++i)
   {
@@ -272,7 +279,8 @@ struct alignas(64) RealFft512
       }
     }
 
-    // Stage 1: len = 16, q = 4 (128-bit SSE4/AVX)
+    // Stage 1: len = 16, q = 4
+#if defined(NAMTURBO_ARCH_X86)
     {
       const __m128 neg = _mm_set1_ps(-0.0f);
       const __m128 w1r = _mm_load_ps(s1_w1r), w1i = Inverse ? _mm_xor_ps(_mm_load_ps(s1_w1i), neg) : _mm_load_ps(s1_w1i);
@@ -365,6 +373,49 @@ struct alignas(64) RealFft512
     // Stage 2 (q = 16) and Stage 3 (q = 64)
     avx_stage(16, s2_w1r, s2_w1i, s2_w2r, s2_w2i, s2_w3r, s2_w3i);
     avx_stage(64, s3_w1r, s3_w1i, s3_w2r, s3_w2i, s3_w3r, s3_w3i);
+#else
+    auto scalar_stage = [&](int q, const float* w1r_p, const float* w1i_p, const float* w2r_p, const float* w2i_p,
+                            const float* w3r_p, const float* w3i_p)
+    {
+      const int len = 4 * q;
+      for (int i = 0; i < kHalfFft; i += len)
+      {
+        for (int j = 0; j < q; ++j)
+        {
+          const float w1r = w1r_p[j], w1i = Inverse ? -w1i_p[j] : w1i_p[j];
+          const float w2r = w2r_p[j], w2i = Inverse ? -w2i_p[j] : w2i_p[j];
+          const float w3r = w3r_p[j], w3i = Inverse ? -w3i_p[j] : w3i_p[j];
+          const int p0 = i + j, p1 = p0 + q, p2 = p1 + q, p3 = p2 + q;
+          const float ar = re[p0], ai = im[p0];
+          const float br = re[p1], bi = im[p1];
+          const float cr = re[p2], ci = im[p2];
+          const float dr = re[p3], di = im[p3];
+          const float x1r = w1r * br - w1i * bi, x1i = w1r * bi + w1i * br;
+          const float x2r = w2r * cr - w2i * ci, x2i = w2r * ci + w2i * cr;
+          const float x3r = w3r * dr - w3i * di, x3i = w3r * di + w3i * dr;
+          const float t0r = ar + x2r, t0i = ai + x2i;
+          const float t1r = ar - x2r, t1i = ai - x2i;
+          const float t2r = x1r + x3r, t2i = x1i + x3i;
+          const float t3r = x1r - x3r, t3i = x1i - x3i;
+          re[p0] = t0r + t2r; im[p0] = t0i + t2i;
+          re[p2] = t0r - t2r; im[p2] = t0i - t2i;
+          if constexpr (!Inverse)
+          {
+            re[p1] = t1r + t3i; im[p1] = t1i - t3r;
+            re[p3] = t1r - t3i; im[p3] = t1i + t3r;
+          }
+          else
+          {
+            re[p1] = t1r - t3i; im[p1] = t1i + t3r;
+            re[p3] = t1r + t3i; im[p3] = t1i - t3r;
+          }
+        }
+      }
+    };
+    scalar_stage(4,  s1_w1r, s1_w1i, s1_w2r, s1_w2i, s1_w3r, s1_w3i);
+    scalar_stage(16, s2_w1r, s2_w1i, s2_w2r, s2_w2i, s2_w3r, s2_w3i);
+    scalar_stage(64, s3_w1r, s3_w1i, s3_w2r, s3_w2i, s3_w3r, s3_w3i);
+#endif
   }
 
   // Forward RFFT of 512 real samples (prev[0..255] followed by cur[0..255]) -> packed out_re/out_im[0..255].
@@ -377,6 +428,7 @@ struct alignas(64) RealFft512
     // AVX2 de-interleave 512 real floats into 256 even (zr) and 256 odd (zi) floats.
     auto deinterleave = [](const float* NAMTURBO_RESTRICT src, float* NAMTURBO_RESTRICT ev, float* NAMTURBO_RESTRICT od, int n_pairs)
     {
+#if defined(NAMTURBO_ARCH_X86)
       for (int k = 0; k < n_pairs; k += 8)
       {
         const __m256 v0 = _mm256_loadu_ps(src + 2 * k);
@@ -388,6 +440,13 @@ struct alignas(64) RealFft512
         _mm256_store_ps(ev + k, e);
         _mm256_store_ps(od + k, o);
       }
+#else
+      for (int k = 0; k < n_pairs; ++k)
+      {
+        ev[k] = src[2 * k];
+        od[k] = src[2 * k + 1];
+      }
+#endif
     };
     deinterleave(prev, zr, zi, kHalfFft / 2);
     deinterleave(cur,  zr + kHalfFft / 2, zi + kHalfFft / 2, kHalfFft / 2);
@@ -448,6 +507,7 @@ struct alignas(64) RealFft512
     fft256<true>(zr, zi);
 
     // Interleave second half zr[128..255] & zi[128..255] -> tail_out[0..255].
+#if defined(NAMTURBO_ARCH_X86)
     for (int k = 0; k < kHalfFft / 2; k += 8)
     {
       const __m256 ev = _mm256_load_ps(zr + kHalfFft / 2 + k);
@@ -457,6 +517,13 @@ struct alignas(64) RealFft512
       _mm256_storeu_ps(tail_out + 2 * k,     _mm256_permute2f128_ps(lo, hi, 0x20));
       _mm256_storeu_ps(tail_out + 2 * k + 8, _mm256_permute2f128_ps(lo, hi, 0x31));
     }
+#else
+    for (int k = 0; k < kHalfFft / 2; ++k)
+    {
+      tail_out[2 * k]     = zr[kHalfFft / 2 + k];
+      tail_out[2 * k + 1] = zi[kHalfFft / 2 + k];
+    }
+#endif
   }
 };
 #if defined(_MSC_VER)
@@ -491,6 +558,7 @@ NAMTURBO_FORCEINLINE void fdl_mac_range(const float* NAMTURBO_RESTRICT fdl_re, c
     dc_acc  += xr0[0] * hr0[0] + xr1[0] * hr1[0] + xr2[0] * hr2[0] + xr3[0] * hr3[0];
     nyq_acc += xi0[0] * hi0[0] + xi1[0] * hi1[0] + xi2[0] * hi2[0] + xi3[0] * hi3[0];
 
+#if defined(NAMTURBO_ARCH_X86)
     for (int k = 0; k < kHalfFft; k += 8)
     {
       __m256 ar = _mm256_load_ps(acc_re + k);
@@ -513,6 +581,15 @@ NAMTURBO_FORCEINLINE void fdl_mac_range(const float* NAMTURBO_RESTRICT fdl_re, c
       _mm256_store_ps(acc_re + k, ar);
       _mm256_store_ps(acc_im + k, ai);
     }
+#else
+    for (int k = 0; k < kHalfFft; ++k)
+    {
+      acc_re[k] += (xr0[k] * hr0[k] - xi0[k] * hi0[k]) + (xr1[k] * hr1[k] - xi1[k] * hi1[k]) +
+                   (xr2[k] * hr2[k] - xi2[k] * hi2[k]) + (xr3[k] * hr3[k] - xi3[k] * hi3[k]);
+      acc_im[k] += (xr0[k] * hi0[k] + xi0[k] * hr0[k]) + (xr1[k] * hi1[k] + xi1[k] * hr1[k]) +
+                   (xr2[k] * hi2[k] + xi2[k] * hr2[k]) + (xr3[k] * hi3[k] + xi3[k] * hr3[k]);
+    }
+#endif
   }
   for (; p < p_end; ++p)
   {
@@ -522,6 +599,7 @@ NAMTURBO_FORCEINLINE void fdl_mac_range(const float* NAMTURBO_RESTRICT fdl_re, c
     const float* hi = part_im + static_cast<std::size_t>(p) * kHalfFft;
     dc_acc  += xr[0] * hr[0];
     nyq_acc += xi[0] * hi[0];
+#if defined(NAMTURBO_ARCH_X86)
     for (int k = 0; k < kHalfFft; k += 8)
     {
       const __m256 vxr = _mm256_load_ps(xr + k), vxi = _mm256_load_ps(xi + k);
@@ -535,6 +613,13 @@ NAMTURBO_FORCEINLINE void fdl_mac_range(const float* NAMTURBO_RESTRICT fdl_re, c
       _mm256_store_ps(acc_re + k, ar);
       _mm256_store_ps(acc_im + k, ai);
     }
+#else
+    for (int k = 0; k < kHalfFft; ++k)
+    {
+      acc_re[k] += xr[k] * hr[k] - xi[k] * hi[k];
+      acc_im[k] += xr[k] * hi[k] + xi[k] * hr[k];
+    }
+#endif
   }
 }
 
@@ -557,6 +642,7 @@ NAMTURBO_FORCEINLINE void fdl_mac_1to2_range(const float* NAMTURBO_RESTRICT fdl_
     const float* hiR = hiR_base + static_cast<std::size_t>(p) * kHalfFft;
     dcL  += xr[0] * hrL[0]; nyqL += xi[0] * hiL[0];
     dcR  += xr[0] * hrR[0]; nyqR += xi[0] * hiR[0];
+#if defined(NAMTURBO_ARCH_X86)
     for (int k = 0; k < kHalfFft; k += 8)
     {
       const __m256 vxr = _mm256_load_ps(xr + k), vxi = _mm256_load_ps(xi + k);
@@ -574,6 +660,15 @@ NAMTURBO_FORCEINLINE void fdl_mac_1to2_range(const float* NAMTURBO_RESTRICT fdl_
       _mm256_store_ps(arL + k, aLr); _mm256_store_ps(aiL + k, aLi);
       _mm256_store_ps(arR + k, aRr); _mm256_store_ps(aiR + k, aRi);
     }
+#else
+    for (int k = 0; k < kHalfFft; ++k)
+    {
+      arL[k] += xr[k] * hrL[k] - xi[k] * hiL[k];
+      aiL[k] += xr[k] * hiL[k] + xi[k] * hrL[k];
+      arR[k] += xr[k] * hrR[k] - xi[k] * hiR[k];
+      aiR[k] += xr[k] * hiR[k] + xi[k] * hrR[k];
+    }
+#endif
   }
 }
 
@@ -595,6 +690,7 @@ NAMTURBO_FORCEINLINE void fdl_mac_2to2_range(const float* NAMTURBO_RESTRICT fdlL
     const float* hi  = hi_base + static_cast<std::size_t>(p) * kHalfFft;
     dcL  += xrL[0] * hr[0]; nyqL += xiL[0] * hi[0];
     dcR  += xrR[0] * hr[0]; nyqR += xiR[0] * hi[0];
+#if defined(NAMTURBO_ARCH_X86)
     for (int k = 0; k < kHalfFft; k += 8)
     {
       const __m256 vhr = _mm256_load_ps(hr + k), vhi = _mm256_load_ps(hi + k);
@@ -612,6 +708,15 @@ NAMTURBO_FORCEINLINE void fdl_mac_2to2_range(const float* NAMTURBO_RESTRICT fdlL
       _mm256_store_ps(arL + k, aLr); _mm256_store_ps(aiL + k, aLi);
       _mm256_store_ps(arR + k, aRr); _mm256_store_ps(aiR + k, aRi);
     }
+#else
+    for (int k = 0; k < kHalfFft; ++k)
+    {
+      arL[k] += xrL[k] * hr[k] - xiL[k] * hi[k];
+      aiL[k] += xrL[k] * hi[k] + xiL[k] * hr[k];
+      arR[k] += xrR[k] * hr[k] - xiR[k] * hi[k];
+      aiR[k] += xrR[k] * hi[k] + xiR[k] * hr[k];
+    }
+#endif
   }
 }
 

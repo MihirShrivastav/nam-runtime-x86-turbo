@@ -2,8 +2,7 @@
 
 #include <atomic>
 
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-  #define NAMTURBO_X86 1
+#if defined(NAMTURBO_ARCH_X86)
   // GCC and clang (including clang-cl) via <cpuid.h> and an inline XGETBV: no dependence on the compiler
   // runtime's cpu-model symbols, which clang-cl does not link. MSVC via its intrinsics.
   #if defined(__clang__) || defined(__GNUC__)
@@ -17,13 +16,13 @@ namespace namturbo
 {
 namespace
 {
-// -1: no override; otherwise bit 0 is avx2 and bit 1 is fma. For tests of the failure path on a machine that has both.
+// -1: no override; otherwise bit 0 is avx2, bit 1 is fma, bit 2 is neon.
 std::atomic<int> g_override{-1};
 
 CpuFeatures detect_hardware()
 {
   CpuFeatures f;
-#if defined(NAMTURBO_X86)
+#if defined(NAMTURBO_ARCH_X86)
   bool osxsave = false, avx = false, fma = false, avx2 = false;
   #if defined(__clang__) || defined(__GNUC__)
   unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
@@ -59,8 +58,11 @@ CpuFeatures detect_hardware()
   #endif
   f.avx2 = avx2 && avx && os_ymm;
   f.fma = fma && avx && os_ymm;
+#elif defined(NAMTURBO_ARCH_ARM64)
+  // ASIMD (NEON + FMA) is mandatory in ARMv8-A / AArch64.
+  f.neon = true;
 #endif
-  return f; // non-x86 targets have neither
+  return f;
 }
 } // namespace
 
@@ -72,6 +74,7 @@ CpuFeatures detect_cpu()
     CpuFeatures f;
     f.avx2 = (o & 1) != 0;
     f.fma = (o & 2) != 0;
+    f.neon = (o & 4) != 0;
     return f;
   }
   return detect_hardware();
@@ -79,7 +82,7 @@ CpuFeatures detect_cpu()
 
 void set_cpu_features_for_tests(CpuFeatures features)
 {
-  g_override.store((features.avx2 ? 1 : 0) | (features.fma ? 2 : 0), std::memory_order_relaxed);
+  g_override.store((features.avx2 ? 1 : 0) | (features.fma ? 2 : 0) | (features.neon ? 4 : 0), std::memory_order_relaxed);
 }
 
 void clear_cpu_features_for_tests() { g_override.store(-1, std::memory_order_relaxed); }

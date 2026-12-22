@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-#include "a2_avx2.h"
+#include "a2_dispatch.h"
 #include "a2_ref.h"
 #include "a2_weights.h"
 #include "common.h"
@@ -38,10 +38,10 @@ static double g_slim = 1.0;
 static int g_channels = 8;
 static bool exists(const std::string& p) { return std::ifstream(p).good(); }
 
-// The AVX2 engine for the model under test.
+// The SIMD engine for the model under test (AVX2 on x86-64, NEON on ARM64).
 static std::unique_ptr<A2Engine> make_engine(const A2Weights& w)
 {
-  return w.channels == 8 ? make_a2_avx2(w) : make_a2_lite_avx2(w);
+  return w.channels == 8 ? make_a2_simd(w) : make_a2_lite_simd(w);
 }
 
 // Process `in` in chunks of `block` after reset(max_block).
@@ -192,8 +192,8 @@ static void avx2_rejects_wrong_model_and_repeats()
     }
     return false;
   };
-  const bool full_rejects_lite = rejected(make_a2_avx2, load_a2_weights(g_model, 0.0));
-  const bool lite_rejects_full = rejected(make_a2_lite_avx2, load_a2_weights(g_model, 1.0));
+  const bool full_rejects_lite = rejected(make_a2_simd, load_a2_weights(g_model, 0.0));
+  const bool lite_rejects_full = rejected(make_a2_lite_simd, load_a2_weights(g_model, 1.0));
   std::printf("  A2-Full engine rejects 3 channels: %s; A2-Lite engine rejects 8 channels: %s\n",
               full_rejects_lite ? "yes" : "NO", lite_rejects_full ? "yes" : "NO");
   CHECK(full_rejects_lite);
@@ -236,9 +236,9 @@ int main(int argc, char** argv)
     std::printf("SKIP: model or golden files not found\n");
     return 77;
   }
-  if (!cpu_supports_avx2_fma())
+  if (!cpu_supports_simd())
   {
-    std::printf("SKIP: this CPU (or OS) lacks AVX2+FMA\n");
+    std::printf("SKIP: this CPU (or OS) lacks required SIMD support\n");
     return 77;
   }
   g_model = argv[1];

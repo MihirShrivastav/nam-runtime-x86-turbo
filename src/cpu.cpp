@@ -10,6 +10,11 @@ namespace namturbo
 CpuSupport check_cpu()
 {
   const CpuFeatures f = detect_cpu();
+#if defined(NAMTURBO_ARCH_ARM64)
+  if (f.neon)
+    return {true, std::string()};
+  return {false, "this processor, or its operating system, does not support NEON, which namturbo requires"};
+#else
   if (f.avx2 && f.fma)
     return {true, std::string()};
   std::string missing;
@@ -18,6 +23,7 @@ CpuSupport check_cpu()
   if (!f.fma)
     missing += (missing.empty() ? "" : " and ") + std::string("FMA");
   return {false, "this processor, or its operating system, does not support " + missing + ", which namturbo requires"};
+#endif
 }
 
 const char* version_string() noexcept

@@ -11,6 +11,6 @@ struct CpuSupport
   std::string detail; // when not supported: which feature is missing
 };
 
-// The engines need AVX2 and FMA, and an operating system that saves the 256-bit registers. Does not throw.
+// On x86-64 the engines need AVX2 and FMA (with OS YMM state saving); on ARM64 they use NEON+FMA. Does not throw.
 CpuSupport check_cpu();
 } // namespace namturbo

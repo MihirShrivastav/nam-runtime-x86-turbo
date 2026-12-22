@@ -1,6 +1,9 @@
 #include "resampler.h"
+#include "arch.h"
 
-#include <immintrin.h>
+#if defined(NAMTURBO_ARCH_X86)
+  #include <immintrin.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -71,6 +74,7 @@ inline void mirrored_ring_write(float* ring, int R, std::uint32_t mask, int mirr
 // then 8-wide tail. Fixed summation order for a given n, so the result is bit-identical across block splits.
 inline float dot_product(const float* x, const float* c, int n)
 {
+#if defined(NAMTURBO_ARCH_X86)
   __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
   int t = 0;
   for (; t + 32 <= n; t += 32)
@@ -97,6 +101,12 @@ inline float dot_product(const float* x, const float* c, int n)
   q = _mm_add_ps(q, _mm_movehl_ps(q, q));
   q = _mm_add_ss(q, _mm_shuffle_ps(q, q, 0x55));
   return _mm_cvtss_f32(q);
+#else
+  float s = 0.0f;
+  for (int t = 0; t < n; ++t)
+    s = std::fmaf(x[t], c[t], s);
+  return s;
+#endif
 }
 
 struct Preset
@@ -231,6 +241,7 @@ void HalfBandUp2x::process_split_piece(const float* in, int n, float* even_out, 
   std::memcpy(odd_out, base - (M_ - 1), static_cast<std::size_t>(n) * sizeof(float));
 
   int t = 0;
+#if defined(NAMTURBO_ARCH_X86)
   for (; t + 32 <= n; t += 32)
   {
     __m256 acc0 = _mm256_setzero_ps();
@@ -277,6 +288,16 @@ void HalfBandUp2x::process_split_piece(const float* in, int n, float* even_out, 
     _mm256_store_ps(tmp, acc);
     std::memcpy(even_out + t, tmp, static_cast<std::size_t>(n - t) * sizeof(float));
   }
+#else
+  for (; t < n; ++t)
+  {
+    float acc = 0.0f;
+    const float* b = base + t;
+    for (int k = 0; k < M_; ++k)
+      acc = std::fmaf(c2[k], b[-(M_ - 1 - k)] + b[-(M_ + k)], acc);
+    even_out[t] = acc;
+  }
+#endif
 }
 
 void HalfBandUp2x::process_split(const float* in, int n, float* even_out, float* odd_out)
@@ -301,6 +322,7 @@ void HalfBandUp2x::process_interleaved_piece(const float* in, int n, float* out2
   const float* c2 = coeffs2_.data();
 
   int t = 0;
+#if defined(NAMTURBO_ARCH_X86)
   for (; t + 32 <= n; t += 32)
   {
     __m256 ev0 = _mm256_setzero_ps();
@@ -365,6 +387,17 @@ void HalfBandUp2x::process_interleaved_piece(const float* in, int n, float* out2
       out2x[2 * (t + i) + 1] = od[i];
     }
   }
+#else
+  for (; t < n; ++t)
+  {
+    float ev = 0.0f;
+    const float* b = base + t;
+    for (int k = 0; k < M_; ++k)
+      ev = std::fmaf(c2[k], b[-(M_ - 1 - k)] + b[-(M_ + k)], ev);
+    out2x[2 * t] = ev;
+    out2x[2 * t + 1] = b[-(M_ - 1)];
+  }
+#endif
 }
 
 void HalfBandUp2x::process_interleaved(const float* in, int n, float* out2x)
@@ -434,9 +467,10 @@ void HalfBandDown2x::process_split_piece(const float* even_in, const float* odd_
   const float* base0 = ring0_.data() + oldest0 + h0;
   const float* base1 = ring1_.data() + oldest1; // logical index start0 - M_
   const float* cf = coeffs_.data();
-  const __m256 half = _mm256_set1_ps(0.5f);
 
   int t = 0;
+#if defined(NAMTURBO_ARCH_X86)
+  const __m256 half = _mm256_set1_ps(0.5f);
   for (; t + 32 <= n; t += 32)
   {
     __m256 acc0 = _mm256_mul_ps(half, _mm256_loadu_ps(base1 + t));
@@ -483,6 +517,16 @@ void HalfBandDown2x::process_split_piece(const float* even_in, const float* odd_
     _mm256_store_ps(tmp, acc);
     std::memcpy(out + t, tmp, static_cast<std::size_t>(n - t) * sizeof(float));
   }
+#else
+  for (; t < n; ++t)
+  {
+    float acc = 0.5f * base1[t];
+    const float* b0 = base0 + t;
+    for (int k = 0; k < M_; ++k)
+      acc = std::fmaf(cf[k], b0[-(M_ - 1 - k)] + b0[-(M_ + k)], acc);
+    out[t] = acc;
+  }
+#endif
 }
 
 void HalfBandDown2x::process_split(const float* even_in, const float* odd_in, int n, float* out)
@@ -534,10 +578,11 @@ int HalfBandDown2x::process_interleaved(const float* in2x, int n_in, float* out)
       const float* base0 = ring0_.data() + oldest0 + h0;
       const float* base1 = ring1_.data() + oldest1;
       const float* cf = coeffs_.data();
-      const __m256 half = _mm256_set1_ps(0.5f);
       float* dst = out + produced;
 
       int t = 0;
+#if defined(NAMTURBO_ARCH_X86)
+      const __m256 half = _mm256_set1_ps(0.5f);
       for (; t + 32 <= n0; t += 32)
       {
         __m256 acc0 = _mm256_mul_ps(half, _mm256_loadu_ps(base1 + t));
@@ -584,6 +629,16 @@ int HalfBandDown2x::process_interleaved(const float* in2x, int n_in, float* out)
         _mm256_store_ps(tmp, acc);
         std::memcpy(dst + t, tmp, static_cast<std::size_t>(n0 - t) * sizeof(float));
       }
+#else
+      for (; t < n0; ++t)
+      {
+        float acc = 0.5f * base1[t];
+        const float* b0 = base0 + t;
+        for (int k = 0; k < M_; ++k)
+          acc = std::fmaf(cf[k], b0[-(M_ - 1 - k)] + b0[-(M_ + k)], acc);
+        dst[t] = acc;
+      }
+#endif
       produced += n0;
     }
     done += chunk;
@@ -646,6 +701,7 @@ int PolyphaseStage::process_piece(const float* in, int n, float* out)
     const std::uint32_t read_idx0 = (block_start - static_cast<std::uint32_t>(history)) & mask_;
     const float* NAMTURBO_RESTRICT x_base = ring + read_idx0;
     int i = 0;
+#if defined(NAMTURBO_ARCH_X86)
     for (; i + 16 <= n; i += 16)
     {
       __m256 p0_0 = _mm256_setzero_ps(), p0_1 = _mm256_setzero_ps();
@@ -683,6 +739,7 @@ int PolyphaseStage::process_piece(const float* in, int n, float* out)
       _mm256_storeu_ps(out + 2 * i,     _mm256_permute2f128_ps(lo, hi, 0x20));
       _mm256_storeu_ps(out + 2 * i + 8, _mm256_permute2f128_ps(lo, hi, 0x31));
     }
+#endif
     for (; i < n; ++i)
     {
       const float* xi = x_base + i;
@@ -712,6 +769,7 @@ int PolyphaseStage::process_piece(const float* in, int n, float* out)
     const std::uint32_t read_idx0 = (block_start + static_cast<std::uint32_t>(next_input_) - static_cast<std::uint32_t>(history)) & mask_;
     const float* NAMTURBO_RESTRICT x_base = ring + read_idx0;
     int m = 0;
+#if defined(NAMTURBO_ARCH_X86)
     for (; m + 16 <= num_out; m += 16)
     {
       __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
@@ -753,6 +811,7 @@ int PolyphaseStage::process_piece(const float* in, int n, float* out)
       }
       _mm256_storeu_ps(out + m, a0);
     }
+#endif
     for (; m < num_out; ++m)
     {
       const float* xm = x_base + 2 * m;
@@ -864,6 +923,7 @@ void Oversampler::upsample(const float* in, int n, float* const* phases)
     const float* e = mid192_e_.data();
     const float* o = mid192_o_.data();
     int i = 0;
+#if defined(NAMTURBO_ARCH_X86)
     for (; i + 8 <= piece; i += 8)
     {
       const __m256 e0 = _mm256_loadu_ps(e + 2 * i), e1 = _mm256_loadu_ps(e + 2 * i + 8);
@@ -873,6 +933,7 @@ void Oversampler::upsample(const float* in, int n, float* const* phases)
       _mm256_storeu_ps(p1 + i, _mm256_castsi256_ps(_mm256_permute4x64_epi64(_mm256_castps_si256(_mm256_shuffle_ps(o0, o1, 0x88)), 0xD8)));
       _mm256_storeu_ps(p3 + i, _mm256_castsi256_ps(_mm256_permute4x64_epi64(_mm256_castps_si256(_mm256_shuffle_ps(o0, o1, 0xDD)), 0xD8)));
     }
+#endif
     for (; i < piece; ++i)
     {
       p0[i] = e[2 * i];
@@ -904,6 +965,7 @@ void Oversampler::downsample(const float* const* phases, int n, float* out)
     float* e = mid192_e_.data();
     float* o = mid192_o_.data();
     int k = 0;
+#if defined(NAMTURBO_ARCH_X86)
     for (; k + 8 <= piece; k += 8)
     {
       const __m256 v0 = _mm256_loadu_ps(p0 + k), v2 = _mm256_loadu_ps(p2 + k);
@@ -915,6 +977,7 @@ void Oversampler::downsample(const float* const* phases, int n, float* out)
       _mm256_storeu_ps(o + 2 * k,     _mm256_permute2f128_ps(olo, ohi, 0x20));
       _mm256_storeu_ps(o + 2 * k + 8, _mm256_permute2f128_ps(olo, ohi, 0x31));
     }
+#endif
     for (; k < piece; ++k)
     {
       e[2 * k] = p0[k];
@@ -1112,9 +1175,10 @@ void RateConverter::to_host(const float* model, int m, float* host, int n)
   }
 }
 
-void convert_f64_to_f32_avx2(const double* NAMTURBO_RESTRICT src, float* NAMTURBO_RESTRICT dst, int n) noexcept
+void convert_f64_to_f32_simd(const double* NAMTURBO_RESTRICT src, float* NAMTURBO_RESTRICT dst, int n) noexcept
 {
   int i = 0;
+#if defined(NAMTURBO_ARCH_X86)
   for (; i + 8 <= n; i += 8)
   {
     const __m128 lo = _mm256_cvtpd_ps(_mm256_loadu_pd(src + i));
@@ -1123,13 +1187,15 @@ void convert_f64_to_f32_avx2(const double* NAMTURBO_RESTRICT src, float* NAMTURB
   }
   for (; i + 4 <= n; i += 4)
     _mm_storeu_ps(dst + i, _mm256_cvtpd_ps(_mm256_loadu_pd(src + i)));
+#endif
   for (; i < n; ++i)
     dst[i] = static_cast<float>(src[i]);
 }
 
-void convert_f32_to_f64_avx2(const float* NAMTURBO_RESTRICT src, double* NAMTURBO_RESTRICT dst, int n) noexcept
+void convert_f32_to_f64_simd(const float* NAMTURBO_RESTRICT src, double* NAMTURBO_RESTRICT dst, int n) noexcept
 {
   int i = 0;
+#if defined(NAMTURBO_ARCH_X86)
   for (; i + 8 <= n; i += 8)
   {
     const __m256 v = _mm256_loadu_ps(src + i);
@@ -1138,6 +1204,7 @@ void convert_f32_to_f64_avx2(const float* NAMTURBO_RESTRICT src, double* NAMTURB
   }
   for (; i + 4 <= n; i += 4)
     _mm256_storeu_pd(dst + i, _mm256_cvtps_pd(_mm_loadu_ps(src + i)));
+#endif
   for (; i < n; ++i)
     dst[i] = static_cast<double>(src[i]);
 }

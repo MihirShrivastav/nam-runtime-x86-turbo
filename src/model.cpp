@@ -3,7 +3,7 @@
 #include <cmath>
 #include <limits>
 
-#include "a2_avx2.h"
+#include "a2_dispatch.h"
 #include "model_impl.h"
 #include "namturbo/error.h"
 #include "sequential_engine.h"
@@ -99,7 +99,7 @@ std::unique_ptr<A2Engine> Model::Impl::make_engine_raw(Variant variant) const
     return make_sequential_engine(std::move(stage_engines));
   }
   const bool use_full = (variant == Variant::Full) ? (packed_full != nullptr) : (packed_lite == nullptr);
-  return use_full ? make_a2_avx2_packed(packed_full) : make_a2_lite_avx2_packed(packed_lite);
+  return use_full ? make_a2_simd_packed(packed_full) : make_a2_lite_simd_packed(packed_lite);
 }
 
 bool Model::Impl::has_slimmable_a2() const noexcept
