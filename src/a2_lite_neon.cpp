@@ -6,8 +6,11 @@
 //     x_old from states_[l].ring (hot in L1D from tap K-1) and writes x_new directly into
 //     states_[l+1].ring + 3-channel mirror fixup (eliminates X_ and bulk ring_write copies).
 //   - Layer 22 writes the final head sum directly into head_ring_ + mirror fixup.
-//   - Tiled FV = 4 vectors (16 frames per tile; 12 accumulators + 4 history + weights <= 20 regs
-//     out of AArch64's 32 vector registers: zero spills across GCC, Clang, Apple Clang, and MSVC).
+//   - Tiled FV = 8 vectors (32 frames per tile): 24 accumulators + 4 streamed history + 1 packed
+//     weight vector = 29/32 AArch64 vector registers (zero spills), halving weight loads and
+//     saturating all 4 Apple Silicon ASIMD FMA pipes.
+//   - Packed 128-bit weight loads (`vld1q_f32(w + j*3)`) + lane-indexed `vfmaq_laneq_f32` (zero
+//     scalar-to-SIMD DUP/FMOV transfers in the inner conv loop).
 //   - Fused 2-output-channel head_tile_2oc for stereo (1->2, 2->2) and direct store to out[oc].
 // Every lane executes the exact same FMA sequence regardless of block boundaries (bit-exact invariance).
 #include "a2_neon.h"
@@ -78,33 +81,54 @@ NAMTURBO_FORCEINLINE void ring_mirror_fixup_3ch(float* ring, int R, int stride, 
   }
 }
 
-// Named-register tile step macro: 3 output channels x FV frame vectors (FV <= 4).
+// Named-register tile step macro: 3 output channels x FV frame vectors (FV in {1, 2, 4, 8}).
+// Loads [w0, w1, w2, pad] once via vld1q_f32 and streams history in 4-vector halves to stay <= 29 regs.
 #define NAMTURBO_LITE_NEON_STEP(j)                                             \
   do                                                                           \
   {                                                                            \
-    const float32x4_t h0 = vld1q_f32(h + (j) * stride);                        \
-    [[maybe_unused]] float32x4_t h1 = h0, h2 = h0, h3 = h0;                    \
-    if constexpr (FV > 1) h1 = vld1q_f32(h + (j) * stride + 4);                \
-    if constexpr (FV > 2) h2 = vld1q_f32(h + (j) * stride + 8);                \
-    if constexpr (FV > 3) h3 = vld1q_f32(h + (j) * stride + 12);               \
-    const float w0 = w[(j) * C + 0];                                           \
-    a00 = vfmaq_n_f32(a00, h0, w0);                                            \
-    if constexpr (FV > 1) a01 = vfmaq_n_f32(a01, h1, w0);                      \
-    if constexpr (FV > 2) a02 = vfmaq_n_f32(a02, h2, w0);                      \
-    if constexpr (FV > 3) a03 = vfmaq_n_f32(a03, h3, w0);                      \
-    const float w1 = w[(j) * C + 1];                                           \
-    a10 = vfmaq_n_f32(a10, h0, w1);                                            \
-    if constexpr (FV > 1) a11 = vfmaq_n_f32(a11, h1, w1);                      \
-    if constexpr (FV > 2) a12 = vfmaq_n_f32(a12, h2, w1);                      \
-    if constexpr (FV > 3) a13 = vfmaq_n_f32(a13, h3, w1);                      \
-    const float w2 = w[(j) * C + 2];                                           \
-    a20 = vfmaq_n_f32(a20, h0, w2);                                            \
-    if constexpr (FV > 1) a21 = vfmaq_n_f32(a21, h1, w2);                      \
-    if constexpr (FV > 2) a22 = vfmaq_n_f32(a22, h2, w2);                      \
-    if constexpr (FV > 3) a23 = vfmaq_n_f32(a23, h3, w2);                      \
+    const float* hj = h + (j) * stride;                                        \
+    const float32x4_t wv = vld1q_f32(w + (j) * C);                             \
+    {                                                                          \
+      const float32x4_t h0 = vld1q_f32(hj);                                    \
+      [[maybe_unused]] float32x4_t h1 = h0, h2 = h0, h3 = h0;                  \
+      if constexpr (FV > 1) h1 = vld1q_f32(hj + 4);                            \
+      if constexpr (FV > 2) h2 = vld1q_f32(hj + 8);                            \
+      if constexpr (FV > 3) h3 = vld1q_f32(hj + 12);                           \
+      a00 = vfmaq_laneq_f32(a00, h0, wv, 0);                                   \
+      if constexpr (FV > 1) a01 = vfmaq_laneq_f32(a01, h1, wv, 0);             \
+      if constexpr (FV > 2) a02 = vfmaq_laneq_f32(a02, h2, wv, 0);             \
+      if constexpr (FV > 3) a03 = vfmaq_laneq_f32(a03, h3, wv, 0);             \
+      a10 = vfmaq_laneq_f32(a10, h0, wv, 1);                                   \
+      if constexpr (FV > 1) a11 = vfmaq_laneq_f32(a11, h1, wv, 1);             \
+      if constexpr (FV > 2) a12 = vfmaq_laneq_f32(a12, h2, wv, 1);             \
+      if constexpr (FV > 3) a13 = vfmaq_laneq_f32(a13, h3, wv, 1);             \
+      a20 = vfmaq_laneq_f32(a20, h0, wv, 2);                                   \
+      if constexpr (FV > 1) a21 = vfmaq_laneq_f32(a21, h1, wv, 2);             \
+      if constexpr (FV > 2) a22 = vfmaq_laneq_f32(a22, h2, wv, 2);             \
+      if constexpr (FV > 3) a23 = vfmaq_laneq_f32(a23, h3, wv, 2);             \
+    }                                                                          \
+    if constexpr (FV > 4)                                                      \
+    {                                                                          \
+      const float32x4_t h4 = vld1q_f32(hj + 16);                               \
+      const float32x4_t h5 = vld1q_f32(hj + 20);                               \
+      const float32x4_t h6 = vld1q_f32(hj + 24);                               \
+      const float32x4_t h7 = vld1q_f32(hj + 28);                               \
+      a04 = vfmaq_laneq_f32(a04, h4, wv, 0);                                   \
+      a05 = vfmaq_laneq_f32(a05, h5, wv, 0);                                   \
+      a06 = vfmaq_laneq_f32(a06, h6, wv, 0);                                   \
+      a07 = vfmaq_laneq_f32(a07, h7, wv, 0);                                   \
+      a14 = vfmaq_laneq_f32(a14, h4, wv, 1);                                   \
+      a15 = vfmaq_laneq_f32(a15, h5, wv, 1);                                   \
+      a16 = vfmaq_laneq_f32(a16, h6, wv, 1);                                   \
+      a17 = vfmaq_laneq_f32(a17, h7, wv, 1);                                   \
+      a24 = vfmaq_laneq_f32(a24, h4, wv, 2);                                   \
+      a25 = vfmaq_laneq_f32(a25, h5, wv, 2);                                   \
+      a26 = vfmaq_laneq_f32(a26, h6, wv, 2);                                   \
+      a27 = vfmaq_laneq_f32(a27, h7, wv, 2);                                   \
+    }                                                                          \
   } while (0)
 
-// One tile of FV vectors (4*FV frames) of one layer, starting at vector v0 of the block.
+// One tile of FV vectors (4*FV frames, FV in {1, 2, 4, 8}) of one layer, starting at vector v0 of the block.
 template <int FV, int K, bool First, bool Last>
 NAMTURBO_FORCEINLINE void layer_tile(const PackedA2LiteLayer& L, int stride, const float* const* NAMTURBO_RESTRICT base,
                                      int v0, const float* NAMTURBO_RESTRICT IN, int in_ch,
@@ -124,35 +148,43 @@ NAMTURBO_FORCEINLINE void layer_tile(const PackedA2LiteLayer& L, int stride, con
   const float32x4_t b0 = vdupq_n_f32(L.conv_b[0]);
   const float32x4_t b1 = vdupq_n_f32(L.conv_b[1]);
   const float32x4_t b2 = vdupq_n_f32(L.conv_b[2]);
-  const float32x4_t in0 = vld1q_f32(IN + v0 * 4);
-  [[maybe_unused]] float32x4_t in1 = in0, in2 = in0, in3 = in0;
-  if constexpr (FV > 1) in1 = vld1q_f32(IN + (v0 + 1) * 4);
-  if constexpr (FV > 2) in2 = vld1q_f32(IN + (v0 + 2) * 4);
-  if constexpr (FV > 3) in3 = vld1q_f32(IN + (v0 + 3) * 4);
 
+  const float32x4_t in0 = vld1q_f32(IN + v0 * 4);
   float32x4_t a00 = vfmaq_n_f32(b0, in0, mx0);
   float32x4_t a10 = vfmaq_n_f32(b1, in0, mx1);
   float32x4_t a20 = vfmaq_n_f32(b2, in0, mx2);
   [[maybe_unused]] float32x4_t a01 = a00, a11 = a10, a21 = a20;
   [[maybe_unused]] float32x4_t a02 = a00, a12 = a10, a22 = a20;
   [[maybe_unused]] float32x4_t a03 = a00, a13 = a10, a23 = a20;
+  [[maybe_unused]] float32x4_t a04 = a00, a14 = a10, a24 = a20;
+  [[maybe_unused]] float32x4_t a05 = a00, a15 = a10, a25 = a20;
+  [[maybe_unused]] float32x4_t a06 = a00, a16 = a10, a26 = a20;
+  [[maybe_unused]] float32x4_t a07 = a00, a17 = a10, a27 = a20;
   if constexpr (FV > 1)
   {
-    a01 = vfmaq_n_f32(b0, in1, mx0);
-    a11 = vfmaq_n_f32(b1, in1, mx1);
-    a21 = vfmaq_n_f32(b2, in1, mx2);
+    const float32x4_t in1 = vld1q_f32(IN + (v0 + 1) * 4);
+    a01 = vfmaq_n_f32(b0, in1, mx0); a11 = vfmaq_n_f32(b1, in1, mx1); a21 = vfmaq_n_f32(b2, in1, mx2);
   }
   if constexpr (FV > 2)
   {
-    a02 = vfmaq_n_f32(b0, in2, mx0);
-    a12 = vfmaq_n_f32(b1, in2, mx1);
-    a22 = vfmaq_n_f32(b2, in2, mx2);
+    const float32x4_t in2 = vld1q_f32(IN + (v0 + 2) * 4);
+    a02 = vfmaq_n_f32(b0, in2, mx0); a12 = vfmaq_n_f32(b1, in2, mx1); a22 = vfmaq_n_f32(b2, in2, mx2);
   }
   if constexpr (FV > 3)
   {
-    a03 = vfmaq_n_f32(b0, in3, mx0);
-    a13 = vfmaq_n_f32(b1, in3, mx1);
-    a23 = vfmaq_n_f32(b2, in3, mx2);
+    const float32x4_t in3 = vld1q_f32(IN + (v0 + 3) * 4);
+    a03 = vfmaq_n_f32(b0, in3, mx0); a13 = vfmaq_n_f32(b1, in3, mx1); a23 = vfmaq_n_f32(b2, in3, mx2);
+  }
+  if constexpr (FV > 4)
+  {
+    const float32x4_t in4 = vld1q_f32(IN + (v0 + 4) * 4);
+    const float32x4_t in5 = vld1q_f32(IN + (v0 + 5) * 4);
+    const float32x4_t in6 = vld1q_f32(IN + (v0 + 6) * 4);
+    const float32x4_t in7 = vld1q_f32(IN + (v0 + 7) * 4);
+    a04 = vfmaq_n_f32(b0, in4, mx0); a14 = vfmaq_n_f32(b1, in4, mx1); a24 = vfmaq_n_f32(b2, in4, mx2);
+    a05 = vfmaq_n_f32(b0, in5, mx0); a15 = vfmaq_n_f32(b1, in5, mx1); a25 = vfmaq_n_f32(b2, in5, mx2);
+    a06 = vfmaq_n_f32(b0, in6, mx0); a16 = vfmaq_n_f32(b1, in6, mx1); a26 = vfmaq_n_f32(b2, in6, mx2);
+    a07 = vfmaq_n_f32(b0, in7, mx0); a17 = vfmaq_n_f32(b1, in7, mx1); a27 = vfmaq_n_f32(b2, in7, mx2);
   }
   if (in_ch > 1)
   {
@@ -161,29 +193,32 @@ NAMTURBO_FORCEINLINE void layer_tile(const PackedA2LiteLayer& L, int stride, con
       const float* NAMTURBO_RESTRICT INc = IN + size_t(ic) * Mp;
       const float m0 = L.mixin[ic][0], m1 = L.mixin[ic][1], m2 = L.mixin[ic][2];
       const float32x4_t c0 = vld1q_f32(INc + v0 * 4);
-      a00 = vfmaq_n_f32(a00, c0, m0);
-      a10 = vfmaq_n_f32(a10, c0, m1);
-      a20 = vfmaq_n_f32(a20, c0, m2);
+      a00 = vfmaq_n_f32(a00, c0, m0); a10 = vfmaq_n_f32(a10, c0, m1); a20 = vfmaq_n_f32(a20, c0, m2);
       if constexpr (FV > 1)
       {
         const float32x4_t c1 = vld1q_f32(INc + (v0 + 1) * 4);
-        a01 = vfmaq_n_f32(a01, c1, m0);
-        a11 = vfmaq_n_f32(a11, c1, m1);
-        a21 = vfmaq_n_f32(a21, c1, m2);
+        a01 = vfmaq_n_f32(a01, c1, m0); a11 = vfmaq_n_f32(a11, c1, m1); a21 = vfmaq_n_f32(a21, c1, m2);
       }
       if constexpr (FV > 2)
       {
         const float32x4_t c2 = vld1q_f32(INc + (v0 + 2) * 4);
-        a02 = vfmaq_n_f32(a02, c2, m0);
-        a12 = vfmaq_n_f32(a12, c2, m1);
-        a22 = vfmaq_n_f32(a22, c2, m2);
+        a02 = vfmaq_n_f32(a02, c2, m0); a12 = vfmaq_n_f32(a12, c2, m1); a22 = vfmaq_n_f32(a22, c2, m2);
       }
       if constexpr (FV > 3)
       {
         const float32x4_t c3 = vld1q_f32(INc + (v0 + 3) * 4);
-        a03 = vfmaq_n_f32(a03, c3, m0);
-        a13 = vfmaq_n_f32(a13, c3, m1);
-        a23 = vfmaq_n_f32(a23, c3, m2);
+        a03 = vfmaq_n_f32(a03, c3, m0); a13 = vfmaq_n_f32(a13, c3, m1); a23 = vfmaq_n_f32(a23, c3, m2);
+      }
+      if constexpr (FV > 4)
+      {
+        const float32x4_t c4 = vld1q_f32(INc + (v0 + 4) * 4);
+        const float32x4_t c5 = vld1q_f32(INc + (v0 + 5) * 4);
+        const float32x4_t c6 = vld1q_f32(INc + (v0 + 6) * 4);
+        const float32x4_t c7 = vld1q_f32(INc + (v0 + 7) * 4);
+        a04 = vfmaq_n_f32(a04, c4, m0); a14 = vfmaq_n_f32(a14, c4, m1); a24 = vfmaq_n_f32(a24, c4, m2);
+        a05 = vfmaq_n_f32(a05, c5, m0); a15 = vfmaq_n_f32(a15, c5, m1); a25 = vfmaq_n_f32(a25, c5, m2);
+        a06 = vfmaq_n_f32(a06, c6, m0); a16 = vfmaq_n_f32(a16, c6, m1); a26 = vfmaq_n_f32(a26, c6, m2);
+        a07 = vfmaq_n_f32(a07, c7, m0); a17 = vfmaq_n_f32(a17, c7, m1); a27 = vfmaq_n_f32(a27, c7, m2);
       }
     }
   }
@@ -197,34 +232,18 @@ NAMTURBO_FORCEINLINE void layer_tile(const PackedA2LiteLayer& L, int stride, con
     NAMTURBO_LITE_NEON_STEP(2);
   }
 
+  // Fused LeakyReLU + HS update + direct ring-to-ring 1x1 residual per vector (keeps live regs <= 28).
   const float32x4_t slope = vdupq_n_f32(kLeakySlope);
-  const float32x4_t act00 = vmaxq_f32(a00, vmulq_f32(slope, a00));
-  const float32x4_t act10 = vmaxq_f32(a10, vmulq_f32(slope, a10));
-  const float32x4_t act20 = vmaxq_f32(a20, vmulq_f32(slope, a20));
-  [[maybe_unused]] float32x4_t act01 = act00, act11 = act10, act21 = act20;
-  [[maybe_unused]] float32x4_t act02 = act00, act12 = act10, act22 = act20;
-  [[maybe_unused]] float32x4_t act03 = act00, act13 = act10, act23 = act20;
-  if constexpr (FV > 1)
-  {
-    act01 = vmaxq_f32(a01, vmulq_f32(slope, a01));
-    act11 = vmaxq_f32(a11, vmulq_f32(slope, a11));
-    act21 = vmaxq_f32(a21, vmulq_f32(slope, a21));
-  }
-  if constexpr (FV > 2)
-  {
-    act02 = vmaxq_f32(a02, vmulq_f32(slope, a02));
-    act12 = vmaxq_f32(a12, vmulq_f32(slope, a12));
-    act22 = vmaxq_f32(a22, vmulq_f32(slope, a22));
-  }
-  if constexpr (FV > 3)
-  {
-    act03 = vmaxq_f32(a03, vmulq_f32(slope, a03));
-    act13 = vmaxq_f32(a13, vmulq_f32(slope, a13));
-    act23 = vmaxq_f32(a23, vmulq_f32(slope, a23));
-  }
+  const float32x4_t lb0 = vdupq_n_f32(L.l1x1_b[0]);
+  const float32x4_t lb1 = vdupq_n_f32(L.l1x1_b[1]);
+  const float32x4_t lb2 = vdupq_n_f32(L.l1x1_b[2]);
 
-  auto store_hs = [&](int vec, float32x4_t c0, float32x4_t c1, float32x4_t c2)
+  auto finish_vec = [&](int vec, float32x4_t z0, float32x4_t z1, float32x4_t z2)
   {
+    const float32x4_t c0 = vmaxq_f32(z0, vmulq_f32(slope, z0));
+    const float32x4_t c1 = vmaxq_f32(z1, vmulq_f32(slope, z1));
+    const float32x4_t c2 = vmaxq_f32(z2, vmulq_f32(slope, z2));
+
     float* hs = HS + vec * 4;
     if constexpr (First)
     {
@@ -245,52 +264,36 @@ NAMTURBO_FORCEINLINE void layer_tile(const PackedA2LiteLayer& L, int stride, con
       vst1q_f32(hs + Mp,     vaddq_f32(vld1q_f32(hs + Mp),     c1));
       vst1q_f32(hs + 2 * Mp, vaddq_f32(vld1q_f32(hs + 2 * Mp), c2));
     }
-  };
-  store_hs(v0, act00, act10, act20);
-  if constexpr (FV > 1) store_hs(v0 + 1, act01, act11, act21);
-  if constexpr (FV > 2) store_hs(v0 + 2, act02, act12, act22);
-  if constexpr (FV > 3) store_hs(v0 + 3, act03, act13, act23);
 
-  if constexpr (!Last)
-  {
-    auto do_res_ch = [&](int o)
+    if constexpr (!Last)
     {
-      const float32x4_t lb = vdupq_n_f32(L.l1x1_b[o]);
-      const float w0 = L.l1x1[0 * C + o];
-      const float w1 = L.l1x1[1 * C + o];
-      const float w2 = L.l1x1[2 * C + o];
-      const float* xi = x_in + o * x_in_stride + v0 * 4;
-      float* xo = x_out + o * x_out_stride + v0 * 4;
+      const int off = vec * 4;
+      float32x4_t r0 = vfmaq_n_f32(lb0, c0, L.l1x1[0 * C + 0]);
+      r0 = vfmaq_n_f32(r0, c1, L.l1x1[1 * C + 0]);
+      r0 = vfmaq_n_f32(r0, c2, L.l1x1[2 * C + 0]);
+      vst1q_f32(x_out + 0 * x_out_stride + off, vaddq_f32(vld1q_f32(x_in + 0 * x_in_stride + off), r0));
 
-      float32x4_t r0 = vfmaq_n_f32(lb, act00, w0);
-      r0 = vfmaq_n_f32(r0, act10, w1);
-      r0 = vfmaq_n_f32(r0, act20, w2);
-      vst1q_f32(xo + 0, vaddq_f32(vld1q_f32(xi + 0), r0));
-      if constexpr (FV > 1)
-      {
-        float32x4_t r1 = vfmaq_n_f32(lb, act01, w0);
-        r1 = vfmaq_n_f32(r1, act11, w1);
-        r1 = vfmaq_n_f32(r1, act21, w2);
-        vst1q_f32(xo + 4, vaddq_f32(vld1q_f32(xi + 4), r1));
-      }
-      if constexpr (FV > 2)
-      {
-        float32x4_t r2 = vfmaq_n_f32(lb, act02, w0);
-        r2 = vfmaq_n_f32(r2, act12, w1);
-        r2 = vfmaq_n_f32(r2, act22, w2);
-        vst1q_f32(xo + 8, vaddq_f32(vld1q_f32(xi + 8), r2));
-      }
-      if constexpr (FV > 3)
-      {
-        float32x4_t r3 = vfmaq_n_f32(lb, act03, w0);
-        r3 = vfmaq_n_f32(r3, act13, w1);
-        r3 = vfmaq_n_f32(r3, act23, w2);
-        vst1q_f32(xo + 12, vaddq_f32(vld1q_f32(xi + 12), r3));
-      }
-    };
-    do_res_ch(0);
-    do_res_ch(1);
-    do_res_ch(2);
+      float32x4_t r1 = vfmaq_n_f32(lb1, c0, L.l1x1[0 * C + 1]);
+      r1 = vfmaq_n_f32(r1, c1, L.l1x1[1 * C + 1]);
+      r1 = vfmaq_n_f32(r1, c2, L.l1x1[2 * C + 1]);
+      vst1q_f32(x_out + 1 * x_out_stride + off, vaddq_f32(vld1q_f32(x_in + 1 * x_in_stride + off), r1));
+
+      float32x4_t r2 = vfmaq_n_f32(lb2, c0, L.l1x1[0 * C + 2]);
+      r2 = vfmaq_n_f32(r2, c1, L.l1x1[1 * C + 2]);
+      r2 = vfmaq_n_f32(r2, c2, L.l1x1[2 * C + 2]);
+      vst1q_f32(x_out + 2 * x_out_stride + off, vaddq_f32(vld1q_f32(x_in + 2 * x_in_stride + off), r2));
+    }
+  };
+  finish_vec(v0, a00, a10, a20);
+  if constexpr (FV > 1) finish_vec(v0 + 1, a01, a11, a21);
+  if constexpr (FV > 2) finish_vec(v0 + 2, a02, a12, a22);
+  if constexpr (FV > 3) finish_vec(v0 + 3, a03, a13, a23);
+  if constexpr (FV > 4)
+  {
+    finish_vec(v0 + 4, a04, a14, a24);
+    finish_vec(v0 + 5, a05, a15, a25);
+    finish_vec(v0 + 6, a06, a16, a26);
+    finish_vec(v0 + 7, a07, a17, a27);
   }
 }
 #undef NAMTURBO_LITE_NEON_STEP
@@ -558,24 +561,25 @@ private:
     float* head_dst = Last ? (head_ring_.data() + (pos_ & head_mask_)) : nullptr;
 
     int v = 0;
-    for (; v + 4 <= nv; v += 4)
+    for (; v + 8 <= nv; v += 8)
+      layer_tile<8, K, First, Last>(L, S.stride, base, v, IN_.data(), in_ch, x_in, S.stride, x_out, x_out_stride,
+                                    HS_.data(), Mp_, head_dst, head_stride_);
+    if (v + 4 <= nv)
+    {
       layer_tile<4, K, First, Last>(L, S.stride, base, v, IN_.data(), in_ch, x_in, S.stride, x_out, x_out_stride,
                                     HS_.data(), Mp_, head_dst, head_stride_);
-    switch (nv - v)
+      v += 4;
+    }
+    if (v + 2 <= nv)
     {
-      case 3:
-        layer_tile<3, K, First, Last>(L, S.stride, base, v, IN_.data(), in_ch, x_in, S.stride, x_out, x_out_stride,
-                                      HS_.data(), Mp_, head_dst, head_stride_);
-        break;
-      case 2:
-        layer_tile<2, K, First, Last>(L, S.stride, base, v, IN_.data(), in_ch, x_in, S.stride, x_out, x_out_stride,
-                                      HS_.data(), Mp_, head_dst, head_stride_);
-        break;
-      case 1:
-        layer_tile<1, K, First, Last>(L, S.stride, base, v, IN_.data(), in_ch, x_in, S.stride, x_out, x_out_stride,
-                                      HS_.data(), Mp_, head_dst, head_stride_);
-        break;
-      default: break;
+      layer_tile<2, K, First, Last>(L, S.stride, base, v, IN_.data(), in_ch, x_in, S.stride, x_out, x_out_stride,
+                                    HS_.data(), Mp_, head_dst, head_stride_);
+      v += 2;
+    }
+    if (v < nv)
+    {
+      layer_tile<1, K, First, Last>(L, S.stride, base, v, IN_.data(), in_ch, x_in, S.stride, x_out, x_out_stride,
+                                    HS_.data(), Mp_, head_dst, head_stride_);
     }
   }
 

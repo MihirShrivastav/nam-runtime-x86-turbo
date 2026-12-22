@@ -45,7 +45,7 @@ struct PackedA2LiteLayer
   static constexpr int C = 3;
   static constexpr int kMaxTaps = 15;
   int K = 0, D = 0, lookback = 0;
-  float W[kMaxTaps * C * C] = {}; // [tap][in][out]
+  float W[kMaxTaps * C * C + 4] = {}; // [tap][in][out] (+4 pad for safe 128-bit NEON loads)
   float conv_b[C] = {}, mixin[kMaxIoChannels][C] = {}, l1x1[C * C] = {}, l1x1_b[C] = {};
 };
 
