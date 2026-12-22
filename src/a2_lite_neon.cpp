@@ -23,25 +23,25 @@ A2Weights unpack_lite(const PackedA2Lite& p)
   w.in_channels = p.in_channels;
   w.out_channels = p.out_channels;
   for (int ic = 0; ic < p.in_channels; ++ic)
-    w.rechannel[ic].assign(p.rechannel[ic], p.rechannel[ic] + C);
+    std::copy(p.rechannel[ic], p.rechannel[ic] + C, w.rechannel[static_cast<std::size_t>(ic)].begin());
   for (int l = 0; l < kLayers; ++l)
   {
-    const PackedA2LiteLayer& src = p.layers[l];
-    A2Layer& dst = w.layers[l];
+    const PackedA2LiteLayer& src = p.layers[static_cast<std::size_t>(l)];
+    A2Layer& dst = w.layers[static_cast<std::size_t>(l)];
     dst.k = src.K;
     dst.d = src.D;
     dst.conv.assign(src.W, src.W + static_cast<std::size_t>(src.K) * C * C);
-    dst.conv_b.assign(src.conv_b, src.conv_b + C);
+    std::copy(src.conv_b, src.conv_b + C, dst.conv_b.begin());
     for (int ic = 0; ic < p.in_channels; ++ic)
-      dst.mixin[ic].assign(src.mixin[ic], src.mixin[ic] + C);
-    dst.l1x1.assign(src.l1x1, src.l1x1 + C * C);
-    dst.l1x1_b.assign(src.l1x1_b, src.l1x1_b + C);
+      std::copy(src.mixin[ic], src.mixin[ic] + C, dst.mixin[static_cast<std::size_t>(ic)].begin());
+    std::copy(src.l1x1, src.l1x1 + C * C, dst.l1x1.begin());
+    std::copy(src.l1x1_b, src.l1x1_b + C, dst.l1x1_b.begin());
   }
   for (int oc = 0; oc < p.out_channels; ++oc)
   {
     for (int k = 0; k < kHeadK; ++k)
-      w.head_w[oc][k].assign(p.head_w[oc][k], p.head_w[oc][k] + C);
-    w.head_b[oc] = p.head_b[oc];
+      std::copy(p.head_w[oc][k], p.head_w[oc][k] + C, w.head_w[static_cast<std::size_t>(oc)][static_cast<std::size_t>(k)].begin());
+    w.head_b[static_cast<std::size_t>(oc)] = p.head_b[oc];
   }
   w.head_scale = p.head_scale;
   return w;
@@ -55,6 +55,13 @@ public:
   void reset(int max_block) override
   {
     inner_->reset(max_block);
+    zero_run_ = 0;
+    idle_ = false;
+    idle_out_.fill(0.0f);
+  }
+  void reset(int max_block, bool prewarm) override
+  {
+    inner_->reset(max_block, prewarm);
     zero_run_ = 0;
     idle_ = false;
     idle_out_.fill(0.0f);
@@ -98,7 +105,7 @@ public:
       }
       inner_->process_multi(in, out, n);
       zero_run_ += n;
-      if (zero_run_ >= inner_->receptive_field())
+      if (zero_run_ >= inner_->prewarm_samples())
       {
         idle_ = true;
         for (int oc = 0; oc < och; ++oc)
@@ -110,10 +117,9 @@ public:
     zero_run_ = 0;
     inner_->process_multi(in, out, n);
   }
-  int channels() const override { return inner_->channels(); }
   int in_channels() const override { return inner_->in_channels(); }
   int out_channels() const override { return inner_->out_channels(); }
-  int receptive_field() const override { return inner_->receptive_field(); }
+  int prewarm_samples() const override { return inner_->prewarm_samples(); }
 
 private:
   std::unique_ptr<A2Engine> inner_;
