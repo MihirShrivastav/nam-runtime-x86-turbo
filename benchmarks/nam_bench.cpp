@@ -28,12 +28,17 @@
 #include <string>
 #include <vector>
 
+#include "arch.h"
 #include "namturbo/namturbo.h"
 #include "pin.h"
-#if defined(_MSC_VER)
-  #include <intrin.h>
-#elif defined(__x86_64__) || defined(__i386__)
-  #include <cpuid.h>
+#if defined(NAMTURBO_ARCH_X86)
+  #if defined(_MSC_VER)
+    #include <intrin.h>
+  #elif defined(__x86_64__) || defined(__i386__)
+    #include <cpuid.h>
+  #endif
+#elif defined(__APPLE__)
+  #include <sys/sysctl.h>
 #endif
 #ifdef NAMTURBO_WITH_NAMCORE
   #include "nam_core.h"
@@ -109,7 +114,7 @@ double median(std::vector<double> v) { return percentile(std::move(v), 0.5); }
 
 std::string cpu_name()
 {
-#if defined(_MSC_VER) || defined(__x86_64__) || defined(__i386__)
+#if defined(NAMTURBO_ARCH_X86)
   unsigned regs[12] = {};
   #if defined(_MSC_VER)
   int r[4];
@@ -134,6 +139,32 @@ std::string cpu_name()
   const size_t first = name.find_first_not_of(' ');
   const size_t last = name.find_last_not_of(' ');
   return first == std::string::npos ? "unknown" : name.substr(first, last - first + 1);
+#elif defined(__APPLE__)
+  char buf[256] = {};
+  size_t len = sizeof(buf);
+  if (sysctlbyname("machdep.cpu.brand_string", buf, &len, nullptr, 0) == 0 && len > 0)
+    return std::string(buf);
+  return "Apple Silicon";
+#elif defined(__linux__) && defined(NAMTURBO_ARCH_ARM64)
+  std::ifstream f("/proc/cpuinfo");
+  std::string line;
+  while (std::getline(f, line))
+  {
+    if (line.rfind("Model name", 0) == 0 || line.rfind("model name", 0) == 0)
+    {
+      const auto pos = line.find(':');
+      if (pos != std::string::npos)
+      {
+        std::string s = line.substr(pos + 1);
+        const size_t first = s.find_first_not_of(" \t");
+        if (first != std::string::npos)
+          return s.substr(first);
+      }
+    }
+  }
+  return "ARM64 Linux";
+#elif defined(_WIN32) && defined(NAMTURBO_ARCH_ARM64)
+  return "ARM64 Windows";
 #else
   return "unknown";
 #endif

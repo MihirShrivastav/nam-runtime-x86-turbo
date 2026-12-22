@@ -5,7 +5,10 @@
 // "Robust" here means: no crash, no hang, no memory overrun, defined behaviour on misuse, correct output
 // on hostile but legal audio, timing that does not depend on what the audio is, and the caller's CPU
 // state left as it was found.
-#include <xmmintrin.h>
+#include "arch.h"
+#if defined(NAMTURBO_ARCH_X86)
+  #include <xmmintrin.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -23,8 +26,9 @@
 #include <string>
 #include <vector>
 
-#include "a2_avx2.h"
+#include "a2_dispatch.h"
 #include "a2_ref.h"
+#include "arch.h"
 #include "a2_weights.h"
 #include "common.h"
 #include "cpu_features.h"
@@ -48,14 +52,14 @@ static std::string g_model, g_data;
 static double g_slim = 1.0; // 1.0: the A2-Full engine, 0.0: the A2-Lite engine
 static bool exists(const std::string& p) { return std::ifstream(p).good(); }
 
-// The AVX2 engine for the model under test.
+// The SIMD engine for the model under test.
 static std::unique_ptr<A2Engine> make_engine(const A2Weights& w)
 {
-  return w.channels == 8 ? make_a2_avx2(w) : make_a2_lite_avx2(w);
+  return w.channels == 8 ? make_a2_simd(w) : make_a2_lite_simd(w);
 }
 static std::unique_ptr<A2Engine> make_engine_at(const A2Weights& w, uint32_t position)
 {
-  return w.channels == 8 ? make_a2_avx2_at_position(w, position) : make_a2_lite_avx2_at_position(w, position);
+  return w.channels == 8 ? make_a2_simd_at_position(w, position) : make_a2_lite_simd_at_position(w, position);
 }
 static const A2Weights& weights()
 {
@@ -478,6 +482,7 @@ static void caller_cpu_state_is_restored()
   std::vector<float> out(64);
   auto e = make_engine(weights());
   e->reset(64);
+#if defined(NAMTURBO_ARCH_X86)
   const unsigned saved = _mm_getcsr();
   bool ok = true;
   for (unsigned csr : {0x1F80u /* default */, 0x1F80u | 0x8040u /* FTZ+DAZ already on */, 0x1F80u | 0x2000u /* round toward zero bits */})
@@ -491,6 +496,27 @@ static void caller_cpu_state_is_restored()
   }
   _mm_setcsr(saved);
   CHECK(ok);
+#elif defined(NAMTURBO_ARCH_ARM64) && !defined(_MSC_VER)
+  std::uint64_t saved = 0;
+  __asm__ volatile("mrs %0, fpcr" : "=r"(saved));
+  constexpr std::uint64_t kFz = 1ULL << 24;
+  bool ok = true;
+  for (std::uint64_t fpcr : {saved & ~kFz, saved | kFz})
+  {
+    __asm__ volatile("msr fpcr, %0" : : "r"(fpcr));
+    e->process(x.data(), out.data(), 64);
+    std::uint64_t after = 0;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(after));
+    const bool same = (after & kFz) == (fpcr & kFz);
+    std::printf("  FPCR.FZ %u before, %u after: %s\n", unsigned((fpcr & kFz) != 0), unsigned((after & kFz) != 0), same ? "restored" : "CHANGED");
+    ok = ok && same;
+  }
+  __asm__ volatile("msr fpcr, %0" : : "r"(saved));
+  CHECK(ok);
+#else
+  e->process(x.data(), out.data(), 64);
+  CHECK(true);
+#endif
 }
 
 static void tiny_max_block_matches_normal()
@@ -541,9 +567,9 @@ int main(int argc, char** argv)
     std::printf("SKIP: model or golden files not found\n");
     return 77;
   }
-  if (!cpu_supports_avx2_fma())
+  if (!cpu_supports_simd())
   {
-    std::printf("SKIP: this CPU (or OS) lacks AVX2+FMA\n");
+    std::printf("SKIP: this CPU (or OS) lacks required SIMD support\n");
     return 77;
   }
   g_model = argv[1];

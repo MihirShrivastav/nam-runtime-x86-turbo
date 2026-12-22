@@ -225,7 +225,7 @@ int main(int argc, char** argv)
                       in, out, buffer, iters)),
            block_us);
 
-#ifdef NAMTURBO_PROFILE
+#if defined(NAMTURBO_PROFILE) && defined(NAMTURBO_ARCH_X86)
     if (backend == "avx2")
     {
       a2_avx2_profile_dump();

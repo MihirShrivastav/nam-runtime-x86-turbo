@@ -11,7 +11,6 @@
 #include <string>
 #include <vector>
 
-#include "a2_avx2.h"
 #include "a2_dispatch.h"
 #include "a2_engine.h"
 #include "engine_util.h"
@@ -871,10 +870,10 @@ void Processor::process_multi(const double* const* in, double* const* out, int n
     {
       const int m = std::min(n - done, impl_->max_block);
       for (int ic = 0; ic < impl_->in_ch; ++ic)
-        convert_f64_to_f32_avx2(in[ic] + done, impl_->in_f[static_cast<std::size_t>(ic)].data(), m);
+        convert_f64_to_f32_simd(in[ic] + done, impl_->in_f[static_cast<std::size_t>(ic)].data(), m);
       impl_->run_multi(fin, fout, m);
       for (int oc = 0; oc < impl_->out_ch; ++oc)
-        convert_f32_to_f64_avx2(impl_->out_f[static_cast<std::size_t>(oc)].data(), out[oc] + done, m);
+        convert_f32_to_f64_simd(impl_->out_f[static_cast<std::size_t>(oc)].data(), out[oc] + done, m);
       done += m;
     }
   }

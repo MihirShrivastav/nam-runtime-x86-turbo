@@ -51,11 +51,12 @@ static std::optional<ErrorCode> error_of(F&& f, std::string* what = nullptr)
 // Restores the real CPU features when a case ends, even by an exception.
 struct Override
 {
-  explicit Override(bool avx2, bool fma)
+  explicit Override(bool avx2, bool fma, bool neon = false)
   {
     CpuFeatures f;
     f.avx2 = avx2;
     f.fma = fma;
+    f.neon = neon;
     set_cpu_features_for_tests(f);
   }
   ~Override() { clear_cpu_features_for_tests(); }
@@ -66,6 +67,17 @@ static bool contains(const std::string& text, const char* word) { return text.fi
 static void check_cpu_names_what_is_missing()
 {
   std::printf("check_cpu_names_what_is_missing\n");
+#if defined(NAMTURBO_ARCH_ARM64)
+  {
+    Override o(false, false, false);
+    const CpuSupport c = check_cpu();
+    CHECK(!c.supported && contains(c.detail, "NEON"));
+  }
+  {
+    Override o(false, false, true);
+    CHECK(check_cpu().supported && check_cpu().detail.empty());
+  }
+#else
   {
     Override o(false, false);
     const CpuSupport c = check_cpu();
@@ -85,6 +97,7 @@ static void check_cpu_names_what_is_missing()
     Override o(true, true);
     CHECK(check_cpu().supported && check_cpu().detail.empty());
   }
+#endif
 }
 
 static void loading_works_and_prepare_fails_cleanly(const std::string& model_path, bool real_cpu_ok)
@@ -110,8 +123,13 @@ static void loading_works_and_prepare_fails_cleanly(const std::string& model_pat
     c.max_block = 64;
     std::string what;
     CHECK(error_of([&] { p.prepare(c); }, &what) == ErrorCode::CpuUnsupported);
+#if defined(NAMTURBO_ARCH_ARM64)
+    CHECK(contains(what, "NEON"));
+    std::printf("  missing NEON: \"%s\"\n", what.c_str());
+#else
     CHECK(contains(what, missing.first ? "FMA" : "AVX2"));
     std::printf("  missing %s%s: \"%s\"\n", missing.first ? "" : "AVX2 ", missing.second ? "" : "FMA", what.c_str());
+#endif
 
     // The processor stays usable: process() before a successful prepare() gives silence, and prepare_swap() says it is not prepared.
     std::vector<float> in(100, 0.5f), out(100, 9.0f);
@@ -170,17 +188,27 @@ static void the_engine_dispatcher_refuses_and_falls_back(const std::string& mode
 {
   std::printf("the_engine_dispatcher_refuses_and_falls_back\n");
   const A2Weights w = load_a2_weights(model_path, 1.0);
-  Override o(false, false);
-  bool threw = false;
+  Override o(false, false, false);
+  bool threw_avx2 = false;
   try
   {
     make_a2_engine(w, Backend::Avx2, nullptr);
   }
   catch (const std::runtime_error&)
   {
-    threw = true;
+    threw_avx2 = true;
   }
-  CHECK(threw); // an explicit request for AVX2 is refused ...
+  CHECK(threw_avx2); // an explicit request for AVX2 is refused ...
+  bool threw_neon = false;
+  try
+  {
+    make_a2_engine(w, Backend::Neon, nullptr);
+  }
+  catch (const std::runtime_error&)
+  {
+    threw_neon = true;
+  }
+  CHECK(threw_neon); // ... an explicit request for NEON is refused ...
   Backend chosen = Backend::Avx2;
   auto engine = make_a2_engine(w, Backend::Auto, &chosen);
   CHECK(engine && chosen == Backend::Scalar); // ... and an automatic choice falls back to the reference engine (used by tests and tools only)

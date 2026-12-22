@@ -35,10 +35,43 @@ set(NAMTURBO_TEST_MODEL "${CMAKE_CURRENT_LIST_DIR}/tests/data/a2-example.nam" CA
 set(NAMTURBO_TEST_DATA "${CMAKE_CURRENT_LIST_DIR}/tests/data" CACHE PATH "Folder with the test inputs and the reference outputs")
 
 # ---------------------------------------------------------------------------------------------------------------------
+# Target architecture detection (x86-64 vs ARM64 / AArch64)
+# ---------------------------------------------------------------------------------------------------------------------
+string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" NAMTURBO_PROC_LOWER)
+string(TOLOWER "${CMAKE_OSX_ARCHITECTURES}" NAMTURBO_OSX_ARCH_LOWER)
+string(TOLOWER "${CMAKE_GENERATOR_PLATFORM}" NAMTURBO_GEN_PLAT_LOWER)
+if(NAMTURBO_OSX_ARCH_LOWER MATCHES "arm64|aarch64"
+   OR NAMTURBO_GEN_PLAT_LOWER MATCHES "arm64|aarch64"
+   OR NAMTURBO_PROC_LOWER MATCHES "arm64|aarch64")
+  set(NAMTURBO_IS_ARM64 ON)
+  set(NAMTURBO_IS_X86 OFF)
+else()
+  set(NAMTURBO_IS_ARM64 OFF)
+  set(NAMTURBO_IS_X86 ON)
+endif()
+
+# ---------------------------------------------------------------------------------------------------------------------
 # The library
 # ---------------------------------------------------------------------------------------------------------------------
-add_library(namturbo STATIC src/a2_weights.cpp src/a2_ref.cpp src/a2_avx2.cpp src/a2_lite_avx2.cpp src/cpu_features.cpp src/a2_dispatch.cpp
-  src/linear_engine.cpp src/sequential_engine.cpp src/model.cpp src/processor.cpp src/cpu.cpp src/resampler.cpp)
+set(NAMTURBO_SOURCES
+  src/a2_weights.cpp
+  src/a2_ref.cpp
+  src/cpu_features.cpp
+  src/a2_dispatch.cpp
+  src/linear_engine.cpp
+  src/sequential_engine.cpp
+  src/model.cpp
+  src/processor.cpp
+  src/cpu.cpp
+  src/resampler.cpp
+)
+if(NAMTURBO_IS_ARM64)
+  list(APPEND NAMTURBO_SOURCES src/a2_neon.cpp src/a2_lite_neon.cpp)
+else()
+  list(APPEND NAMTURBO_SOURCES src/a2_avx2.cpp src/a2_lite_avx2.cpp)
+endif()
+
+add_library(namturbo STATIC ${NAMTURBO_SOURCES})
 add_library(namturbo::namturbo ALIAS namturbo)
 target_compile_features(namturbo PUBLIC cxx_std_20)
 target_include_directories(namturbo PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_LIST_DIR}/include>" "$<INSTALL_INTERFACE:include>"
@@ -54,14 +87,15 @@ else()
   target_compile_options(namturbo PRIVATE -Wall -Wextra)
 endif()
 
-# The AVX2 files (the engines and the resampler) need AVX2/FMA code generation. GCC and clang(-cl) need -mavx2 -mfma;
-# MSVC also benefits from /arch:AVX2 so scalar ops interleaved with 256-bit intrinsics emit VEX instructions instead of
-# legacy SSE (avoiding AVX-SSE transition penalties). cpu_features.cpp and processor.cpp are deliberately NOT given these
-# flags so callers can safely probe CPU support on non-AVX2 machines.
-if(NOT MSVC OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-  set_source_files_properties(src/a2_avx2.cpp src/a2_lite_avx2.cpp src/resampler.cpp src/linear_engine.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
-else()
-  set_source_files_properties(src/a2_avx2.cpp src/a2_lite_avx2.cpp src/resampler.cpp src/linear_engine.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+# On x86-64, the AVX2 files (the engines, linear engine, and resampler) need AVX2/FMA code generation.
+# cpu_features.cpp and processor.cpp are deliberately NOT given these flags so callers can safely probe CPU support
+# on non-AVX2 machines. On ARM64, NEON+FMA are mandatory in ARMv8-A and enabled by default.
+if(NAMTURBO_IS_X86)
+  if(NOT MSVC OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    set_source_files_properties(src/a2_avx2.cpp src/a2_lite_avx2.cpp src/resampler.cpp src/linear_engine.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+  else()
+    set_source_files_properties(src/a2_avx2.cpp src/a2_lite_avx2.cpp src/resampler.cpp src/linear_engine.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+  endif()
 endif()
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -189,8 +223,8 @@ if(NAMTURBO_BASELINE)
   target_compile_definitions(namcore PUBLIC NAM_ENABLE_A2_FAST)
   # NAM Core uses Eigen, which uses AVX2 and FMA only when the compiler is told to generate them. A plug-in author who wants speed does
   # that, so the baseline is built that way by default; switch it off to compare with NAM Core as its own tools build it.
-  option(NAMTURBO_BASELINE_AVX2 "Build NAM Core (the baseline) with AVX2 and FMA code generation" ON)
-  if(NAMTURBO_BASELINE_AVX2)
+  option(NAMTURBO_BASELINE_AVX2 "Build NAM Core (the baseline) with AVX2 and FMA code generation on x86-64" ON)
+  if(NAMTURBO_IS_X86 AND NAMTURBO_BASELINE_AVX2)
     if(MSVC AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
       target_compile_options(namcore PRIVATE /arch:AVX2)
     else()

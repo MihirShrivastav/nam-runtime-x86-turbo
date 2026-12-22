@@ -7,10 +7,15 @@
 #include <cstring>
 #include <new>
 
+#include "arch.h"
+
 #if defined(_MSC_VER)
   #include <malloc.h>
+  #if defined(NAMTURBO_ARCH_ARM64)
+    #include <cfloat>
+  #endif
 #endif
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#if defined(NAMTURBO_ARCH_X86)
   #include <xmmintrin.h>
   #define NAMTURBO_FTZ_X86 1
 #endif
@@ -118,6 +123,46 @@ public:
   {
     if (changed_)
       _mm_setcsr(static_cast<unsigned>(saved_));
+  }
+#elif defined(NAMTURBO_ARCH_ARM64) && !defined(_MSC_VER)
+  ScopedNoDenormals()
+  {
+    std::uint64_t fpcr = 0;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
+    saved_ = fpcr;
+    constexpr std::uint64_t kFz = 1ULL << 24; // FPCR.FZ (Flush-to-Zero)
+    changed_ = (fpcr & kFz) == 0;
+    if (changed_)
+    {
+      const std::uint64_t next = fpcr | kFz;
+      __asm__ volatile("msr fpcr, %0" : : "r"(next));
+    }
+  }
+  ~ScopedNoDenormals()
+  {
+    if (changed_)
+      __asm__ volatile("msr fpcr, %0" : : "r"(saved_));
+  }
+#elif defined(NAMTURBO_ARCH_ARM64) && defined(_MSC_VER)
+  ScopedNoDenormals()
+  {
+    unsigned cur = 0;
+    _controlfp_s(&cur, 0, 0);
+    saved_ = cur;
+    changed_ = (cur & _MCW_DN) != _DN_FLUSH;
+    if (changed_)
+    {
+      unsigned ignored = 0;
+      _controlfp_s(&ignored, _DN_FLUSH, _MCW_DN);
+    }
+  }
+  ~ScopedNoDenormals()
+  {
+    if (changed_)
+    {
+      unsigned ignored = 0;
+      _controlfp_s(&ignored, static_cast<unsigned>(saved_) & _MCW_DN, _MCW_DN);
+    }
   }
 #else
   ScopedNoDenormals() = default;

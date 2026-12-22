@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-#include "a2_avx2.h"
+#include "a2_dispatch.h"
 #include "a2_ref.h"
 #include "a2_weights.h"
 #include "namturbo/namturbo.h"
@@ -260,7 +260,7 @@ void test_a2_multichannel_parity(int C, int in_ch, int out_ch, uint32_t seed)
   CHECK(w.out_channels == out_ch);
 
   auto ref = namturbo::make_a2_ref(w);
-  auto avx = (C == 8) ? namturbo::make_a2_avx2(w) : namturbo::make_a2_lite_avx2(w);
+  auto avx = (C == 8) ? namturbo::make_a2_simd(w) : namturbo::make_a2_lite_simd(w);
   ref->reset(256);
   avx->reset(256);
 
