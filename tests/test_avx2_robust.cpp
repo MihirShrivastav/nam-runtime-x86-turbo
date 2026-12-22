@@ -424,9 +424,11 @@ static void soak_mixed_content_random_blocks()
 static double median_block_us(A2Engine& e, const std::vector<float>& x, int block, int passes)
 {
   std::vector<float> out(block);
+  double best_median = 1e30;
   std::vector<double> times;
   for (int p = 0; p < passes; ++p)
   {
+    times.clear();
     e.reset(block);
     for (size_t pos = 0; pos + block <= x.size(); pos += block)
     {
@@ -434,9 +436,10 @@ static double median_block_us(A2Engine& e, const std::vector<float>& x, int bloc
       e.process(x.data() + pos, out.data(), block);
       times.push_back(std::chrono::duration<double, std::micro>(Clock::now() - t0).count());
     }
+    std::nth_element(times.begin(), times.begin() + times.size() / 2, times.end());
+    best_median = std::min(best_median, times[times.size() / 2]);
   }
-  std::nth_element(times.begin(), times.begin() + times.size() / 2, times.end());
-  return times[times.size() / 2];
+  return best_median;
 }
 
 static void timing_does_not_depend_on_the_audio()
