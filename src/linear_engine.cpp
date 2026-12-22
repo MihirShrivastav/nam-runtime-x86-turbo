@@ -4,6 +4,8 @@
 
 #if defined(NAMTURBO_ARCH_X86)
   #include <immintrin.h>
+#elif defined(NAMTURBO_ARCH_ARM64)
+  #include <arm_neon.h>
 #endif
 
 #include <algorithm>
@@ -103,6 +105,52 @@ NAMTURBO_FORCEINLINE void fir_direct_avx2(const float* NAMTURBO_RESTRICT h_rev, 
       a0 = _mm256_fmadd_ps(_mm256_broadcast_ss(h_rev + k), _mm256_loadu_ps(xi + k), a0);
     _mm256_storeu_ps(out + i, a0);
   }
+#elif defined(NAMTURBO_ARCH_ARM64)
+  const float32x4_t vbias = vdupq_n_f32(bias);
+
+  for (; i + 16 <= n; i += 16)
+  {
+    float32x4_t a0 = vbias, a1 = vbias, a2 = vbias, a3 = vbias;
+    if (accumulate)
+    {
+      a0 = vaddq_f32(a0, vld1q_f32(out + i));
+      a1 = vaddq_f32(a1, vld1q_f32(out + i + 4));
+      a2 = vaddq_f32(a2, vld1q_f32(out + i + 8));
+      a3 = vaddq_f32(a3, vld1q_f32(out + i + 12));
+    }
+    if (tail)
+    {
+      a0 = vaddq_f32(a0, vld1q_f32(tail + i));
+      a1 = vaddq_f32(a1, vld1q_f32(tail + i + 4));
+      a2 = vaddq_f32(a2, vld1q_f32(tail + i + 8));
+      a3 = vaddq_f32(a3, vld1q_f32(tail + i + 12));
+    }
+    const float* NAMTURBO_RESTRICT xi = x_base + i;
+    for (int k = 0; k < head_len; ++k)
+    {
+      const float hk = h_rev[k];
+      const float* xk = xi + k;
+      a0 = vfmaq_n_f32(a0, vld1q_f32(xk),      hk);
+      a1 = vfmaq_n_f32(a1, vld1q_f32(xk + 4),  hk);
+      a2 = vfmaq_n_f32(a2, vld1q_f32(xk + 8),  hk);
+      a3 = vfmaq_n_f32(a3, vld1q_f32(xk + 12), hk);
+    }
+    vst1q_f32(out + i,      a0);
+    vst1q_f32(out + i + 4,  a1);
+    vst1q_f32(out + i + 8,  a2);
+    vst1q_f32(out + i + 12, a3);
+  }
+
+  for (; i + 4 <= n; i += 4)
+  {
+    float32x4_t a0 = vbias;
+    if (accumulate) a0 = vaddq_f32(a0, vld1q_f32(out + i));
+    if (tail)       a0 = vaddq_f32(a0, vld1q_f32(tail + i));
+    const float* NAMTURBO_RESTRICT xi = x_base + i;
+    for (int k = 0; k < head_len; ++k)
+      a0 = vfmaq_n_f32(a0, vld1q_f32(xi + k), h_rev[k]);
+    vst1q_f32(out + i, a0);
+  }
 #endif
 
   for (; i < n; ++i)
@@ -172,6 +220,72 @@ NAMTURBO_FORCEINLINE void fir_direct_1to2_avx2(const float* NAMTURBO_RESTRICT h0
     }
     _mm256_storeu_ps(out0 + i, l0);
     _mm256_storeu_ps(out1 + i, r0);
+  }
+#elif defined(NAMTURBO_ARCH_ARM64)
+  const float32x4_t vb0 = vdupq_n_f32(bias0);
+  const float32x4_t vb1 = vdupq_n_f32(bias1);
+
+  for (; i + 16 <= n; i += 16)
+  {
+    float32x4_t l0 = vb0, l1 = vb0, l2 = vb0, l3 = vb0;
+    float32x4_t r0 = vb1, r1 = vb1, r2 = vb1, r3 = vb1;
+    if (tail0)
+    {
+      l0 = vaddq_f32(l0, vld1q_f32(tail0 + i));
+      l1 = vaddq_f32(l1, vld1q_f32(tail0 + i + 4));
+      l2 = vaddq_f32(l2, vld1q_f32(tail0 + i + 8));
+      l3 = vaddq_f32(l3, vld1q_f32(tail0 + i + 12));
+      r0 = vaddq_f32(r0, vld1q_f32(tail1 + i));
+      r1 = vaddq_f32(r1, vld1q_f32(tail1 + i + 4));
+      r2 = vaddq_f32(r2, vld1q_f32(tail1 + i + 8));
+      r3 = vaddq_f32(r3, vld1q_f32(tail1 + i + 12));
+    }
+    const float* NAMTURBO_RESTRICT xi = x_base + i;
+    for (int k = 0; k < head_len; ++k)
+    {
+      const float* xk = xi + k;
+      const float32x4_t x0 = vld1q_f32(xk);
+      const float32x4_t x1 = vld1q_f32(xk + 4);
+      const float32x4_t x2 = vld1q_f32(xk + 8);
+      const float32x4_t x3 = vld1q_f32(xk + 12);
+      const float wl = h0[k];
+      const float wr = h1[k];
+      l0 = vfmaq_n_f32(l0, x0, wl);
+      l1 = vfmaq_n_f32(l1, x1, wl);
+      l2 = vfmaq_n_f32(l2, x2, wl);
+      l3 = vfmaq_n_f32(l3, x3, wl);
+      r0 = vfmaq_n_f32(r0, x0, wr);
+      r1 = vfmaq_n_f32(r1, x1, wr);
+      r2 = vfmaq_n_f32(r2, x2, wr);
+      r3 = vfmaq_n_f32(r3, x3, wr);
+    }
+    vst1q_f32(out0 + i,      l0);
+    vst1q_f32(out0 + i + 4,  l1);
+    vst1q_f32(out0 + i + 8,  l2);
+    vst1q_f32(out0 + i + 12, l3);
+    vst1q_f32(out1 + i,      r0);
+    vst1q_f32(out1 + i + 4,  r1);
+    vst1q_f32(out1 + i + 8,  r2);
+    vst1q_f32(out1 + i + 12, r3);
+  }
+
+  for (; i + 4 <= n; i += 4)
+  {
+    float32x4_t l0 = vb0, r0 = vb1;
+    if (tail0)
+    {
+      l0 = vaddq_f32(l0, vld1q_f32(tail0 + i));
+      r0 = vaddq_f32(r0, vld1q_f32(tail1 + i));
+    }
+    const float* NAMTURBO_RESTRICT xi = x_base + i;
+    for (int k = 0; k < head_len; ++k)
+    {
+      const float32x4_t x0 = vld1q_f32(xi + k);
+      l0 = vfmaq_n_f32(l0, x0, h0[k]);
+      r0 = vfmaq_n_f32(r0, x0, h1[k]);
+    }
+    vst1q_f32(out0 + i, l0);
+    vst1q_f32(out1 + i, r0);
   }
 #endif
 
@@ -373,6 +487,58 @@ struct alignas(64) RealFft512
     // Stage 2 (q = 16) and Stage 3 (q = 64)
     avx_stage(16, s2_w1r, s2_w1i, s2_w2r, s2_w2i, s2_w3r, s2_w3i);
     avx_stage(64, s3_w1r, s3_w1i, s3_w2r, s3_w2i, s3_w3r, s3_w3i);
+#elif defined(NAMTURBO_ARCH_ARM64)
+    auto neon_stage = [&](int q, const float* w1r_p, const float* w1i_p, const float* w2r_p, const float* w2i_p,
+                          const float* w3r_p, const float* w3i_p)
+    {
+      const int len = 4 * q;
+      for (int i = 0; i < kHalfFft; i += len)
+      {
+        for (int j = 0; j < q; j += 4)
+        {
+          const float32x4_t w1r = vld1q_f32(w1r_p + j);
+          const float32x4_t w1i = Inverse ? vnegq_f32(vld1q_f32(w1i_p + j)) : vld1q_f32(w1i_p + j);
+          const float32x4_t w2r = vld1q_f32(w2r_p + j);
+          const float32x4_t w2i = Inverse ? vnegq_f32(vld1q_f32(w2i_p + j)) : vld1q_f32(w2i_p + j);
+          const float32x4_t w3r = vld1q_f32(w3r_p + j);
+          const float32x4_t w3i = Inverse ? vnegq_f32(vld1q_f32(w3i_p + j)) : vld1q_f32(w3i_p + j);
+
+          const int p0 = i + j, p1 = p0 + q, p2 = p1 + q, p3 = p2 + q;
+          const float32x4_t ar = vld1q_f32(re + p0), ai = vld1q_f32(im + p0);
+          const float32x4_t br = vld1q_f32(re + p1), bi = vld1q_f32(im + p1);
+          const float32x4_t cr = vld1q_f32(re + p2), ci = vld1q_f32(im + p2);
+          const float32x4_t dr = vld1q_f32(re + p3), di = vld1q_f32(im + p3);
+
+          const float32x4_t x1r = vfmsq_f32(vmulq_f32(w1r, br), w1i, bi);
+          const float32x4_t x1i = vfmaq_f32(vmulq_f32(w1r, bi), w1i, br);
+          const float32x4_t x2r = vfmsq_f32(vmulq_f32(w2r, cr), w2i, ci);
+          const float32x4_t x2i = vfmaq_f32(vmulq_f32(w2r, ci), w2i, cr);
+          const float32x4_t x3r = vfmsq_f32(vmulq_f32(w3r, dr), w3i, di);
+          const float32x4_t x3i = vfmaq_f32(vmulq_f32(w3r, di), w3i, dr);
+
+          const float32x4_t t0r = vaddq_f32(ar, x2r), t0i = vaddq_f32(ai, x2i);
+          const float32x4_t t1r = vsubq_f32(ar, x2r), t1i = vsubq_f32(ai, x2i);
+          const float32x4_t t2r = vaddq_f32(x1r, x3r), t2i = vaddq_f32(x1i, x3i);
+          const float32x4_t t3r = vsubq_f32(x1r, x3r), t3i = vsubq_f32(x1i, x3i);
+
+          vst1q_f32(re + p0, vaddq_f32(t0r, t2r)); vst1q_f32(im + p0, vaddq_f32(t0i, t2i));
+          vst1q_f32(re + p2, vsubq_f32(t0r, t2r)); vst1q_f32(im + p2, vsubq_f32(t0i, t2i));
+          if constexpr (!Inverse)
+          {
+            vst1q_f32(re + p1, vaddq_f32(t1r, t3i)); vst1q_f32(im + p1, vsubq_f32(t1i, t3r));
+            vst1q_f32(re + p3, vsubq_f32(t1r, t3i)); vst1q_f32(im + p3, vaddq_f32(t1i, t3r));
+          }
+          else
+          {
+            vst1q_f32(re + p1, vsubq_f32(t1r, t3i)); vst1q_f32(im + p1, vaddq_f32(t1i, t3r));
+            vst1q_f32(re + p3, vaddq_f32(t1r, t3i)); vst1q_f32(im + p3, vsubq_f32(t1i, t3r));
+          }
+        }
+      }
+    };
+    neon_stage(4,  s1_w1r, s1_w1i, s1_w2r, s1_w2i, s1_w3r, s1_w3i);
+    neon_stage(16, s2_w1r, s2_w1i, s2_w2r, s2_w2i, s2_w3r, s2_w3i);
+    neon_stage(64, s3_w1r, s3_w1i, s3_w2r, s3_w2i, s3_w3r, s3_w3i);
 #else
     auto scalar_stage = [&](int q, const float* w1r_p, const float* w1i_p, const float* w2r_p, const float* w2i_p,
                             const float* w3r_p, const float* w3i_p)
@@ -439,6 +605,13 @@ struct alignas(64) RealFft512
         const __m256 o = _mm256_castsi256_ps(_mm256_permute4x64_epi64(_mm256_castps_si256(o_shuf), 0xD8));
         _mm256_store_ps(ev + k, e);
         _mm256_store_ps(od + k, o);
+      }
+#elif defined(NAMTURBO_ARCH_ARM64)
+      for (int k = 0; k < n_pairs; k += 4)
+      {
+        const float32x4x2_t v = vld2q_f32(src + 2 * k);
+        vst1q_f32(ev + k, v.val[0]);
+        vst1q_f32(od + k, v.val[1]);
       }
 #else
       for (int k = 0; k < n_pairs; ++k)
@@ -517,6 +690,14 @@ struct alignas(64) RealFft512
       _mm256_storeu_ps(tail_out + 2 * k,     _mm256_permute2f128_ps(lo, hi, 0x20));
       _mm256_storeu_ps(tail_out + 2 * k + 8, _mm256_permute2f128_ps(lo, hi, 0x31));
     }
+#elif defined(NAMTURBO_ARCH_ARM64)
+    for (int k = 0; k < kHalfFft / 2; k += 4)
+    {
+      float32x4x2_t v;
+      v.val[0] = vld1q_f32(zr + kHalfFft / 2 + k);
+      v.val[1] = vld1q_f32(zi + kHalfFft / 2 + k);
+      vst2q_f32(tail_out + 2 * k, v);
+    }
 #else
     for (int k = 0; k < kHalfFft / 2; ++k)
     {
@@ -587,6 +768,29 @@ NAMTURBO_FORCEINLINE void fdl_mac_range(const float* NAMTURBO_RESTRICT fdl_re, c
       _mm256_store_ps(acc_re + k, ar);
       _mm256_store_ps(acc_im + k, ai);
     }
+#elif defined(NAMTURBO_ARCH_ARM64)
+    for (int k = 0; k < kHalfFft; k += 4)
+    {
+      float32x4_t ar = vld1q_f32(acc_re + k);
+      float32x4_t ai = vld1q_f32(acc_im + k);
+
+      auto step = [&](const float* xr, const float* xi, const float* hr, const float* hi)
+      {
+        const float32x4_t vxr = vld1q_f32(xr + k), vxi = vld1q_f32(xi + k);
+        const float32x4_t vhr = vld1q_f32(hr + k), vhi = vld1q_f32(hi + k);
+        ar = vfmaq_f32(ar, vxr, vhr);
+        ar = vfmsq_f32(ar, vxi, vhi);
+        ai = vfmaq_f32(ai, vxr, vhi);
+        ai = vfmaq_f32(ai, vxi, vhr);
+      };
+      step(xr0, xi0, hr0, hi0);
+      step(xr1, xi1, hr1, hi1);
+      step(xr2, xi2, hr2, hi2);
+      step(xr3, xi3, hr3, hi3);
+
+      vst1q_f32(acc_re + k, ar);
+      vst1q_f32(acc_im + k, ai);
+    }
 #else
     for (int k = 0; k < kHalfFft; ++k)
     {
@@ -618,6 +822,20 @@ NAMTURBO_FORCEINLINE void fdl_mac_range(const float* NAMTURBO_RESTRICT fdl_re, c
       ai = _mm256_fmadd_ps(vxi, vhr, ai);
       _mm256_store_ps(acc_re + k, ar);
       _mm256_store_ps(acc_im + k, ai);
+    }
+#elif defined(NAMTURBO_ARCH_ARM64)
+    for (int k = 0; k < kHalfFft; k += 4)
+    {
+      const float32x4_t vxr = vld1q_f32(xr + k), vxi = vld1q_f32(xi + k);
+      const float32x4_t vhr = vld1q_f32(hr + k), vhi = vld1q_f32(hi + k);
+      float32x4_t ar = vld1q_f32(acc_re + k);
+      float32x4_t ai = vld1q_f32(acc_im + k);
+      ar = vfmaq_f32(ar, vxr, vhr);
+      ar = vfmsq_f32(ar, vxi, vhi);
+      ai = vfmaq_f32(ai, vxr, vhi);
+      ai = vfmaq_f32(ai, vxi, vhr);
+      vst1q_f32(acc_re + k, ar);
+      vst1q_f32(acc_im + k, ai);
     }
 #else
     for (int k = 0; k < kHalfFft; ++k)
@@ -666,6 +884,24 @@ NAMTURBO_FORCEINLINE void fdl_mac_1to2_range(const float* NAMTURBO_RESTRICT fdl_
       _mm256_store_ps(arL + k, aLr); _mm256_store_ps(aiL + k, aLi);
       _mm256_store_ps(arR + k, aRr); _mm256_store_ps(aiR + k, aRi);
     }
+#elif defined(NAMTURBO_ARCH_ARM64)
+    for (int k = 0; k < kHalfFft; k += 4)
+    {
+      const float32x4_t vxr  = vld1q_f32(xr + k),  vxi  = vld1q_f32(xi + k);
+      const float32x4_t vhrL = vld1q_f32(hrL + k), vhiL = vld1q_f32(hiL + k);
+      const float32x4_t vhrR = vld1q_f32(hrR + k), vhiR = vld1q_f32(hiR + k);
+
+      float32x4_t aLr = vld1q_f32(arL + k), aLi = vld1q_f32(aiL + k);
+      float32x4_t aRr = vld1q_f32(arR + k), aRi = vld1q_f32(aiR + k);
+
+      aLr = vfmaq_f32(aLr, vxr, vhrL); aLr = vfmsq_f32(aLr, vxi, vhiL);
+      aLi = vfmaq_f32(aLi, vxr, vhiL); aLi = vfmaq_f32(aLi, vxi, vhrL);
+      aRr = vfmaq_f32(aRr, vxr, vhrR); aRr = vfmsq_f32(aRr, vxi, vhiR);
+      aRi = vfmaq_f32(aRi, vxr, vhiR); aRi = vfmaq_f32(aRi, vxi, vhrR);
+
+      vst1q_f32(arL + k, aLr); vst1q_f32(aiL + k, aLi);
+      vst1q_f32(arR + k, aRr); vst1q_f32(aiR + k, aRi);
+    }
 #else
     for (int k = 0; k < kHalfFft; ++k)
     {
@@ -713,6 +949,24 @@ NAMTURBO_FORCEINLINE void fdl_mac_2to2_range(const float* NAMTURBO_RESTRICT fdlL
 
       _mm256_store_ps(arL + k, aLr); _mm256_store_ps(aiL + k, aLi);
       _mm256_store_ps(arR + k, aRr); _mm256_store_ps(aiR + k, aRi);
+    }
+#elif defined(NAMTURBO_ARCH_ARM64)
+    for (int k = 0; k < kHalfFft; k += 4)
+    {
+      const float32x4_t vhr  = vld1q_f32(hr + k),  vhi  = vld1q_f32(hi + k);
+      const float32x4_t vxrL = vld1q_f32(xrL + k), vxiL = vld1q_f32(xiL + k);
+      const float32x4_t vxrR = vld1q_f32(xrR + k), vxiR = vld1q_f32(xiR + k);
+
+      float32x4_t aLr = vld1q_f32(arL + k), aLi = vld1q_f32(aiL + k);
+      float32x4_t aRr = vld1q_f32(arR + k), aRi = vld1q_f32(aiR + k);
+
+      aLr = vfmaq_f32(aLr, vxrL, vhr); aLr = vfmsq_f32(aLr, vxiL, vhi);
+      aLi = vfmaq_f32(aLi, vxrL, vhi); aLi = vfmaq_f32(aLi, vxiL, vhr);
+      aRr = vfmaq_f32(aRr, vxrR, vhr); aRr = vfmsq_f32(aRr, vxiR, vhi);
+      aRi = vfmaq_f32(aRi, vxrR, vhi); aRi = vfmaq_f32(aRi, vxiR, vhr);
+
+      vst1q_f32(arL + k, aLr); vst1q_f32(aiL + k, aLi);
+      vst1q_f32(arR + k, aRr); vst1q_f32(aiR + k, aRi);
     }
 #else
     for (int k = 0; k < kHalfFft; ++k)

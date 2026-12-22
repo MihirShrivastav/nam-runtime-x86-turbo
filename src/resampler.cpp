@@ -3,6 +3,8 @@
 
 #if defined(NAMTURBO_ARCH_X86)
   #include <immintrin.h>
+#elif defined(NAMTURBO_ARCH_ARM64)
+  #include <arm_neon.h>
 #endif
 
 #include <algorithm>
@@ -101,6 +103,21 @@ inline float dot_product(const float* x, const float* c, int n)
   q = _mm_add_ps(q, _mm_movehl_ps(q, q));
   q = _mm_add_ss(q, _mm_shuffle_ps(q, q, 0x55));
   return _mm_cvtss_f32(q);
+#elif defined(NAMTURBO_ARCH_ARM64)
+  float32x4_t a0 = vdupq_n_f32(0.0f), a1 = a0, a2 = a0, a3 = a0;
+  int t = 0;
+  for (; t + 16 <= n; t += 16)
+  {
+    a0 = vfmaq_f32(a0, vld1q_f32(x + t),      vld1q_f32(c + t));
+    a1 = vfmaq_f32(a1, vld1q_f32(x + t + 4),  vld1q_f32(c + t + 4));
+    a2 = vfmaq_f32(a2, vld1q_f32(x + t + 8),  vld1q_f32(c + t + 8));
+    a3 = vfmaq_f32(a3, vld1q_f32(x + t + 12), vld1q_f32(c + t + 12));
+  }
+  if (t + 4 <= n) { a0 = vfmaq_f32(a0, vld1q_f32(x + t), vld1q_f32(c + t)); t += 4; }
+  if (t + 4 <= n) { a1 = vfmaq_f32(a1, vld1q_f32(x + t), vld1q_f32(c + t)); t += 4; }
+  if (t + 4 <= n) { a2 = vfmaq_f32(a2, vld1q_f32(x + t), vld1q_f32(c + t)); }
+  const float32x4_t s = vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3));
+  return vaddvq_f32(s);
 #else
   float s = 0.0f;
   for (int t = 0; t < n; ++t)
@@ -288,6 +305,46 @@ void HalfBandUp2x::process_split_piece(const float* in, int n, float* even_out, 
     _mm256_store_ps(tmp, acc);
     std::memcpy(even_out + t, tmp, static_cast<std::size_t>(n - t) * sizeof(float));
   }
+#elif defined(NAMTURBO_ARCH_ARM64)
+  for (; t + 16 <= n; t += 16)
+  {
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = acc0, acc2 = acc0, acc3 = acc0;
+    const float* NAMTURBO_RESTRICT b = base + t;
+    for (int k = 0; k < M_; ++k)
+    {
+      const float ck = c2[k];
+      const float* bp = b - (M_ - 1 - k);
+      const float* bm = b - (M_ + k);
+      acc0 = vfmaq_n_f32(acc0, vaddq_f32(vld1q_f32(bp),      vld1q_f32(bm)),      ck);
+      acc1 = vfmaq_n_f32(acc1, vaddq_f32(vld1q_f32(bp + 4),  vld1q_f32(bm + 4)),  ck);
+      acc2 = vfmaq_n_f32(acc2, vaddq_f32(vld1q_f32(bp + 8),  vld1q_f32(bm + 8)),  ck);
+      acc3 = vfmaq_n_f32(acc3, vaddq_f32(vld1q_f32(bp + 12), vld1q_f32(bm + 12)), ck);
+    }
+    vst1q_f32(even_out + t,      acc0);
+    vst1q_f32(even_out + t + 4,  acc1);
+    vst1q_f32(even_out + t + 8,  acc2);
+    vst1q_f32(even_out + t + 12, acc3);
+  }
+  for (; t + 4 <= n; t += 4)
+  {
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    const float* b = base + t;
+    for (int k = 0; k < M_; ++k)
+    {
+      const float32x4_t sum = vaddq_f32(vld1q_f32(b - (M_ - 1 - k)), vld1q_f32(b - (M_ + k)));
+      acc = vfmaq_n_f32(acc, sum, c2[k]);
+    }
+    vst1q_f32(even_out + t, acc);
+  }
+  for (; t < n; ++t)
+  {
+    float acc = 0.0f;
+    const float* b = base + t;
+    for (int k = 0; k < M_; ++k)
+      acc = std::fmaf(c2[k], b[-(M_ - 1 - k)] + b[-(M_ + k)], acc);
+    even_out[t] = acc;
+  }
 #else
   for (; t < n; ++t)
   {
@@ -386,6 +443,58 @@ void HalfBandUp2x::process_interleaved_piece(const float* in, int n, float* out2
       out2x[2 * (t + i)] = tmp[i];
       out2x[2 * (t + i) + 1] = od[i];
     }
+  }
+#elif defined(NAMTURBO_ARCH_ARM64)
+  for (; t + 16 <= n; t += 16)
+  {
+    float32x4_t ev0 = vdupq_n_f32(0.0f);
+    float32x4_t ev1 = ev0, ev2 = ev0, ev3 = ev0;
+    const float* NAMTURBO_RESTRICT b = base + t;
+    for (int k = 0; k < M_; ++k)
+    {
+      const float ck = c2[k];
+      const float* bp = b - (M_ - 1 - k);
+      const float* bm = b - (M_ + k);
+      ev0 = vfmaq_n_f32(ev0, vaddq_f32(vld1q_f32(bp),      vld1q_f32(bm)),      ck);
+      ev1 = vfmaq_n_f32(ev1, vaddq_f32(vld1q_f32(bp + 4),  vld1q_f32(bm + 4)),  ck);
+      ev2 = vfmaq_n_f32(ev2, vaddq_f32(vld1q_f32(bp + 8),  vld1q_f32(bm + 8)),  ck);
+      ev3 = vfmaq_n_f32(ev3, vaddq_f32(vld1q_f32(bp + 12), vld1q_f32(bm + 12)), ck);
+    }
+    const float* od_ptr = b - (M_ - 1);
+    auto store_interleaved = [&](float32x4_t ev, int off)
+    {
+      float32x4x2_t pair;
+      pair.val[0] = ev;
+      pair.val[1] = vld1q_f32(od_ptr + off);
+      vst2q_f32(out2x + 2 * (t + off), pair);
+    };
+    store_interleaved(ev0, 0);
+    store_interleaved(ev1, 4);
+    store_interleaved(ev2, 8);
+    store_interleaved(ev3, 12);
+  }
+  for (; t + 4 <= n; t += 4)
+  {
+    float32x4_t ev = vdupq_n_f32(0.0f);
+    const float* b = base + t;
+    for (int k = 0; k < M_; ++k)
+    {
+      const float32x4_t sum = vaddq_f32(vld1q_f32(b - (M_ - 1 - k)), vld1q_f32(b - (M_ + k)));
+      ev = vfmaq_n_f32(ev, sum, c2[k]);
+    }
+    float32x4x2_t pair;
+    pair.val[0] = ev;
+    pair.val[1] = vld1q_f32(b - (M_ - 1));
+    vst2q_f32(out2x + 2 * t, pair);
+  }
+  for (; t < n; ++t)
+  {
+    float ev = 0.0f;
+    const float* b = base + t;
+    for (int k = 0; k < M_; ++k)
+      ev = std::fmaf(c2[k], b[-(M_ - 1 - k)] + b[-(M_ + k)], ev);
+    out2x[2 * t] = ev;
+    out2x[2 * t + 1] = b[-(M_ - 1)];
   }
 #else
   for (; t < n; ++t)
@@ -517,6 +626,49 @@ void HalfBandDown2x::process_split_piece(const float* even_in, const float* odd_
     _mm256_store_ps(tmp, acc);
     std::memcpy(out + t, tmp, static_cast<std::size_t>(n - t) * sizeof(float));
   }
+#elif defined(NAMTURBO_ARCH_ARM64)
+  const float32x4_t half = vdupq_n_f32(0.5f);
+  for (; t + 16 <= n; t += 16)
+  {
+    float32x4_t acc0 = vmulq_f32(half, vld1q_f32(base1 + t));
+    float32x4_t acc1 = vmulq_f32(half, vld1q_f32(base1 + t + 4));
+    float32x4_t acc2 = vmulq_f32(half, vld1q_f32(base1 + t + 8));
+    float32x4_t acc3 = vmulq_f32(half, vld1q_f32(base1 + t + 12));
+    const float* NAMTURBO_RESTRICT b0 = base0 + t;
+    for (int k = 0; k < M_; ++k)
+    {
+      const float ck = cf[k];
+      const float* bp = b0 - (M_ - 1 - k);
+      const float* bm = b0 - (M_ + k);
+      acc0 = vfmaq_n_f32(acc0, vaddq_f32(vld1q_f32(bp),      vld1q_f32(bm)),      ck);
+      acc1 = vfmaq_n_f32(acc1, vaddq_f32(vld1q_f32(bp + 4),  vld1q_f32(bm + 4)),  ck);
+      acc2 = vfmaq_n_f32(acc2, vaddq_f32(vld1q_f32(bp + 8),  vld1q_f32(bm + 8)),  ck);
+      acc3 = vfmaq_n_f32(acc3, vaddq_f32(vld1q_f32(bp + 12), vld1q_f32(bm + 12)), ck);
+    }
+    vst1q_f32(out + t,      acc0);
+    vst1q_f32(out + t + 4,  acc1);
+    vst1q_f32(out + t + 8,  acc2);
+    vst1q_f32(out + t + 12, acc3);
+  }
+  for (; t + 4 <= n; t += 4)
+  {
+    float32x4_t acc = vmulq_f32(half, vld1q_f32(base1 + t));
+    const float* b0 = base0 + t;
+    for (int k = 0; k < M_; ++k)
+    {
+      const float32x4_t sum = vaddq_f32(vld1q_f32(b0 - (M_ - 1 - k)), vld1q_f32(b0 - (M_ + k)));
+      acc = vfmaq_n_f32(acc, sum, cf[k]);
+    }
+    vst1q_f32(out + t, acc);
+  }
+  for (; t < n; ++t)
+  {
+    float acc = 0.5f * base1[t];
+    const float* b0 = base0 + t;
+    for (int k = 0; k < M_; ++k)
+      acc = std::fmaf(cf[k], b0[-(M_ - 1 - k)] + b0[-(M_ + k)], acc);
+    out[t] = acc;
+  }
 #else
   for (; t < n; ++t)
   {
@@ -629,6 +781,49 @@ int HalfBandDown2x::process_interleaved(const float* in2x, int n_in, float* out)
         _mm256_store_ps(tmp, acc);
         std::memcpy(dst + t, tmp, static_cast<std::size_t>(n0 - t) * sizeof(float));
       }
+#elif defined(NAMTURBO_ARCH_ARM64)
+      const float32x4_t half = vdupq_n_f32(0.5f);
+      for (; t + 16 <= n0; t += 16)
+      {
+        float32x4_t acc0 = vmulq_f32(half, vld1q_f32(base1 + t));
+        float32x4_t acc1 = vmulq_f32(half, vld1q_f32(base1 + t + 4));
+        float32x4_t acc2 = vmulq_f32(half, vld1q_f32(base1 + t + 8));
+        float32x4_t acc3 = vmulq_f32(half, vld1q_f32(base1 + t + 12));
+        const float* NAMTURBO_RESTRICT b0 = base0 + t;
+        for (int k = 0; k < M_; ++k)
+        {
+          const float ck = cf[k];
+          const float* bp = b0 - (M_ - 1 - k);
+          const float* bm = b0 - (M_ + k);
+          acc0 = vfmaq_n_f32(acc0, vaddq_f32(vld1q_f32(bp),      vld1q_f32(bm)),      ck);
+          acc1 = vfmaq_n_f32(acc1, vaddq_f32(vld1q_f32(bp + 4),  vld1q_f32(bm + 4)),  ck);
+          acc2 = vfmaq_n_f32(acc2, vaddq_f32(vld1q_f32(bp + 8),  vld1q_f32(bm + 8)),  ck);
+          acc3 = vfmaq_n_f32(acc3, vaddq_f32(vld1q_f32(bp + 12), vld1q_f32(bm + 12)), ck);
+        }
+        vst1q_f32(dst + t,      acc0);
+        vst1q_f32(dst + t + 4,  acc1);
+        vst1q_f32(dst + t + 8,  acc2);
+        vst1q_f32(dst + t + 12, acc3);
+      }
+      for (; t + 4 <= n0; t += 4)
+      {
+        float32x4_t acc = vmulq_f32(half, vld1q_f32(base1 + t));
+        const float* b0 = base0 + t;
+        for (int k = 0; k < M_; ++k)
+        {
+          const float32x4_t sum = vaddq_f32(vld1q_f32(b0 - (M_ - 1 - k)), vld1q_f32(b0 - (M_ + k)));
+          acc = vfmaq_n_f32(acc, sum, cf[k]);
+        }
+        vst1q_f32(dst + t, acc);
+      }
+      for (; t < n0; ++t)
+      {
+        float acc = 0.5f * base1[t];
+        const float* b0 = base0 + t;
+        for (int k = 0; k < M_; ++k)
+          acc = std::fmaf(cf[k], b0[-(M_ - 1 - k)] + b0[-(M_ + k)], acc);
+        dst[t] = acc;
+      }
 #else
       for (; t < n0; ++t)
       {
@@ -739,6 +934,42 @@ int PolyphaseStage::process_piece(const float* in, int n, float* out)
       _mm256_storeu_ps(out + 2 * i,     _mm256_permute2f128_ps(lo, hi, 0x20));
       _mm256_storeu_ps(out + 2 * i + 8, _mm256_permute2f128_ps(lo, hi, 0x31));
     }
+#elif defined(NAMTURBO_ARCH_ARM64)
+    for (; i + 8 <= n; i += 8)
+    {
+      float32x4_t p0_0 = vdupq_n_f32(0.0f), p0_1 = p0_0;
+      float32x4_t p1_0 = p0_0, p1_1 = p0_0;
+      const float* NAMTURBO_RESTRICT xi = x_base + i;
+      for (int k = 0; k < taps_per_phase_; ++k)
+      {
+        const float32x4_t x0 = vld1q_f32(xi + k);
+        const float32x4_t x1 = vld1q_f32(xi + k + 4);
+        const float w0 = c0[k], w1 = c1[k];
+        p0_0 = vfmaq_n_f32(p0_0, x0, w0);
+        p0_1 = vfmaq_n_f32(p0_1, x1, w0);
+        p1_0 = vfmaq_n_f32(p1_0, x0, w1);
+        p1_1 = vfmaq_n_f32(p1_1, x1, w1);
+      }
+      float32x4x2_t pair0, pair1;
+      pair0.val[0] = p0_0; pair0.val[1] = p1_0;
+      pair1.val[0] = p0_1; pair1.val[1] = p1_1;
+      vst2q_f32(out + 2 * i,     pair0);
+      vst2q_f32(out + 2 * i + 8, pair1);
+    }
+    for (; i + 4 <= n; i += 4)
+    {
+      float32x4_t p0 = vdupq_n_f32(0.0f), p1 = p0;
+      const float* NAMTURBO_RESTRICT xi = x_base + i;
+      for (int k = 0; k < taps_per_phase_; ++k)
+      {
+        const float32x4_t x0 = vld1q_f32(xi + k);
+        p0 = vfmaq_n_f32(p0, x0, c0[k]);
+        p1 = vfmaq_n_f32(p1, x0, c1[k]);
+      }
+      float32x4x2_t pair;
+      pair.val[0] = p0; pair.val[1] = p1;
+      vst2q_f32(out + 2 * i, pair);
+    }
 #endif
     for (; i < n; ++i)
     {
@@ -810,6 +1041,38 @@ int PolyphaseStage::process_piece(const float* in, int n, float* out)
         a0 = _mm256_fmadd_ps(_mm256_broadcast_ss(coefficients + k + 1), o0, a0);
       }
       _mm256_storeu_ps(out + m, a0);
+    }
+#elif defined(NAMTURBO_ARCH_ARM64)
+    for (; m + 8 <= num_out; m += 8)
+    {
+      float32x4_t a0 = vdupq_n_f32(0.0f), a1 = a0;
+      const float* NAMTURBO_RESTRICT xm = x_base + 2 * m;
+      for (int k = 0; k < taps_per_phase_; k += 2)
+      {
+        const float ce = coefficients[k];
+        const float co = coefficients[k + 1];
+        const float* xk = xm + k;
+        const float32x4x2_t p0 = vld2q_f32(xk);
+        const float32x4x2_t p1 = vld2q_f32(xk + 8);
+        a0 = vfmaq_n_f32(a0, p0.val[0], ce);
+        a0 = vfmaq_n_f32(a0, p0.val[1], co);
+        a1 = vfmaq_n_f32(a1, p1.val[0], ce);
+        a1 = vfmaq_n_f32(a1, p1.val[1], co);
+      }
+      vst1q_f32(out + m,     a0);
+      vst1q_f32(out + m + 4, a1);
+    }
+    for (; m + 4 <= num_out; m += 4)
+    {
+      float32x4_t a0 = vdupq_n_f32(0.0f);
+      const float* NAMTURBO_RESTRICT xm = x_base + 2 * m;
+      for (int k = 0; k < taps_per_phase_; k += 2)
+      {
+        const float32x4x2_t p0 = vld2q_f32(xm + k);
+        a0 = vfmaq_n_f32(a0, p0.val[0], coefficients[k]);
+        a0 = vfmaq_n_f32(a0, p0.val[1], coefficients[k + 1]);
+      }
+      vst1q_f32(out + m, a0);
     }
 #endif
     for (; m < num_out; ++m)

@@ -1,0 +1,70 @@
+name: ARM64 Benchmarks
+
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: "Number of timed runs per buffer size"
+        required: false
+        default: "5"
+      seconds:
+        description: "Audio duration in seconds per run"
+        required: false
+        default: "2.0"
+
+permissions:
+  contents: read
+
+jobs:
+  bench-arm64:
+    name: Benchmark (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux ARM64 (Neoverse, GCC)
+            os: ubuntu-24.04-arm
+            slug: linux-arm64-gcc
+          - label: macOS ARM64 (Apple Silicon)
+            os: macos-15
+            slug: macos-arm64-clang
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install NumPy
+        run: python3 -m pip install numpy
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DNAMTURBO_BASELINE=ON -DNAMTURBO_WERROR=ON
+      - name: Build benchmark targets
+        run: cmake --build build --target nam_bench precision_probe two_instance --parallel
+      - name: Run precision probe vs NAM Core
+        run: |
+          mkdir -p bench-results
+          ./build/precision_probe tests/data/a2-example.nam 1.0 --check | tee bench-results/precision_full_${{ matrix.slug }}.log
+          ./build/precision_probe tests/data/a2-example.nam 0.0 --check | tee bench-results/precision_lite_${{ matrix.slug }}.log
+      - name: Run nam_bench vs NAM Core
+        run: |
+          ./build/nam_bench --model tests/data/a2-example.nam --buffers 32,64,128,256 --runs ${{ inputs.runs }} --seconds ${{ inputs.seconds }} | tee bench-results/nam_bench_a2-example_${{ matrix.slug }}.md
+          ./build/nam_bench --model tests/data/test-amp-and-cab.nam --buffers 32,64,128,256 --runs ${{ inputs.runs }} --seconds ${{ inputs.seconds }} | tee bench-results/nam_bench_amp-and-cab_${{ matrix.slug }}.md
+      - name: Publish to Job Summary
+        run: |
+          {
+            echo "## ${{ matrix.label }}"
+            echo ""
+            echo "### a2-example.nam"
+            cat bench-results/nam_bench_a2-example_${{ matrix.slug }}.md
+            echo ""
+            echo "### test-amp-and-cab.nam"
+            cat bench-results/nam_bench_amp-and-cab_${{ matrix.slug }}.md
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload benchmark logs
+        uses: actions/upload-artifact@v4
+        with:
+          name: arm64-bench-${{ matrix.slug }}
+          path: bench-results/
