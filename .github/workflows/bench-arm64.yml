@@ -71,7 +71,7 @@ jobs:
   bench-macos-arm64:
     name: Benchmark (macOS ARM64, Apple Silicon)
     if: inputs.runner == 'all' || inputs.runner == 'macos-arm64'
-    runs-on: macos-14
+    runs-on: macos-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
