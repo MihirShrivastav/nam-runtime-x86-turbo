@@ -330,7 +330,11 @@ int main(int argc, char** argv)
     ours.push_back(make(true, a, src_a));
     ours.push_back(make(true, b, src_b));
     const Result r_ours = run(ours, buffer, seconds, paced);
+#if defined(NAMTURBO_ARCH_ARM64)
+    report("ours (NEON engines)", r_ours, buffer, paced);
+#else
     report("ours (AVX2 engines)", r_ours, buffer, paced);
+#endif
     bool ok = r_ours.over_deadline == 0 && r_ours.finite;
     if (with_nam)
     {

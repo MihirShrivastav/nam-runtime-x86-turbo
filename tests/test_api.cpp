@@ -75,7 +75,9 @@ static std::vector<float> test_signal()
 // What the engines, used directly, produce for the whole signal in blocks of 64 after reset(512): the reference of these tests.
 static std::vector<float> engine_output(double slim, const std::vector<float>& in)
 {
-  auto engine = make_a2_engine(load_a2_weights(g_model, slim), Backend::Avx2);
+  Backend chosen = Backend::Scalar;
+  auto engine = make_a2_engine(load_a2_weights(g_model, slim), Backend::Auto, &chosen);
+  CHECK(is_accelerated(chosen));
   engine->reset(512);
   std::vector<float> out(in.size());
   for (size_t pos = 0; pos < in.size(); pos += 64)

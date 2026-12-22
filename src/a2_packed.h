@@ -66,7 +66,7 @@ inline std::shared_ptr<const PackedA2Full> pack_a2_full(const A2Weights& w)
     throw std::invalid_argument("pack_a2_full: A2-Full (8 channels) only");
   if (w.in_channels < 1 || w.in_channels > kMaxIoChannels || w.out_channels < 1 || w.out_channels > kMaxIoChannels)
     throw std::invalid_argument("pack_a2_full: io channels out of range");
-  auto p = std::make_shared<PackedA2Full>();
+  std::shared_ptr<PackedA2Full> p(new PackedA2Full());
   p->in_channels = w.in_channels;
   p->out_channels = w.out_channels;
   for (int ic = 0; ic < w.in_channels; ++ic)

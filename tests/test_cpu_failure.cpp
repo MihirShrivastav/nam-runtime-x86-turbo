@@ -188,17 +188,27 @@ static void the_engine_dispatcher_refuses_and_falls_back(const std::string& mode
 {
   std::printf("the_engine_dispatcher_refuses_and_falls_back\n");
   const A2Weights w = load_a2_weights(model_path, 1.0);
-  Override o(false, false);
-  bool threw = false;
+  Override o(false, false, false);
+  bool threw_avx2 = false;
   try
   {
     make_a2_engine(w, Backend::Avx2, nullptr);
   }
   catch (const std::runtime_error&)
   {
-    threw = true;
+    threw_avx2 = true;
   }
-  CHECK(threw); // an explicit request for AVX2 is refused ...
+  CHECK(threw_avx2); // an explicit request for AVX2 is refused ...
+  bool threw_neon = false;
+  try
+  {
+    make_a2_engine(w, Backend::Neon, nullptr);
+  }
+  catch (const std::runtime_error&)
+  {
+    threw_neon = true;
+  }
+  CHECK(threw_neon); // ... an explicit request for NEON is refused ...
   Backend chosen = Backend::Avx2;
   auto engine = make_a2_engine(w, Backend::Auto, &chosen);
   CHECK(engine && chosen == Backend::Scalar); // ... and an automatic choice falls back to the reference engine (used by tests and tools only)

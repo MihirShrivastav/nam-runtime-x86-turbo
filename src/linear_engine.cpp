@@ -530,6 +530,12 @@ struct alignas(64) RealFft512
   #pragma warning(pop)
 #endif
 
+const RealFft512& shared_fft512() noexcept
+{
+  static const RealFft512 kFft{};
+  return kFft;
+}
+
 // Branchless 4x-unrolled FDL complex MAC over contiguous ring slice [p_begin..p_end)
 // where fdl index decreases with p: fdl_idx = fdl_start - p.
 NAMTURBO_FORCEINLINE void fdl_mac_range(const float* NAMTURBO_RESTRICT fdl_re, const float* NAMTURBO_RESTRICT fdl_im,
@@ -761,6 +767,7 @@ class LinearEngine final : public A2Engine
 public:
   explicit LinearEngine(std::shared_ptr<const LinearWeights> weights)
     : weights_(std::move(weights))
+    , fft_(shared_fft512())
   {
     if (!weights_ || weights_->receptive_field <= 0)
       throw std::invalid_argument("LinearEngine: invalid weights");
@@ -1089,7 +1096,7 @@ private:
   int head_len_ = 1;
   int num_parts_ = 0;
 
-  RealFft512 fft_;
+  const RealFft512& fft_;
   std::vector<PreparedKernel> kernels_;
   std::vector<InputState> inputs_;
   std::vector<OutputState> outputs_;
