@@ -72,6 +72,7 @@ template <class Fn>
 Times time_blocks(Fn&& fn, const std::vector<double>& in, std::vector<double>& out, int buffer)
 {
   std::vector<double> us;
+  us.reserve(in.size() / static_cast<size_t>(buffer));
   for (int pass = 0; pass < 2; ++pass)
     for (size_t pos = 0; pos + buffer <= in.size(); pos += buffer)
     {
@@ -290,6 +291,7 @@ int main(int argc, char** argv)
       std::cerr << "nam_bench: " << cpu.detail << "\n";
       return 2;
     }
+    promote_bench_thread();
     if (core >= 0 && !pin_to_core(core))
       std::cerr << "nam_bench: could not pin to core " << core << "\n";
     const size_t total = static_cast<size_t>(seconds * host_rate);

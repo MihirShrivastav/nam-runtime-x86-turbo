@@ -9,10 +9,16 @@ on:
         options:
           - all
           - linux-arm64
+          - linux-arm64-gcc
+          - linux-arm64-clang
           - macos-arm64
         default: all
+      compare_base:
+        description: "Git ref to A/B compare against on the same runner (leave empty to skip A/B)"
+        required: false
+        default: "main"
       runs:
-        description: "Number of timed runs per buffer size"
+        description: "Number of timed runs / A/B rounds per buffer size"
         required: false
         default: "5"
       seconds:
@@ -24,48 +30,56 @@ permissions:
   contents: read
 
 jobs:
-  bench-linux-arm64:
+  bench-linux-arm64-gcc:
     name: Benchmark (Linux ARM64, GCC)
-    if: inputs.runner == 'all' || inputs.runner == 'linux-arm64'
+    if: inputs.runner == 'all' || inputs.runner == 'linux-arm64' || inputs.runner == 'linux-arm64-gcc'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
         with:
           submodules: recursive
+          fetch-depth: 0
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Install NumPy
         run: python3 -m pip install numpy
-      - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DNAMTURBO_BASELINE=ON -DNAMTURBO_WERROR=ON
-      - name: Build benchmark targets
-        run: cmake --build build --target nam_bench precision_probe two_instance --parallel
-      - name: Run precision probe vs NAM Core
-        run: |
-          mkdir -p bench-results
-          ./build/precision_probe tests/data/a2-example.nam 1.0 --check | tee bench-results/precision_full_linux-arm64-gcc.log
-          ./build/precision_probe tests/data/a2-example.nam 0.0 --check | tee bench-results/precision_lite_linux-arm64-gcc.log
-      - name: Run nam_bench vs NAM Core
-        run: |
-          ./build/nam_bench --model tests/data/a2-example.nam --buffers 32,64,128,256 --runs ${{ inputs.runs }} --seconds ${{ inputs.seconds }} | tee bench-results/nam_bench_a2-example_linux-arm64-gcc.md
-          ./build/nam_bench --model tests/data/test-amp-and-cab.nam --buffers 32,64,128,256 --runs ${{ inputs.runs }} --seconds ${{ inputs.seconds }} | tee bench-results/nam_bench_amp-and-cab_linux-arm64-gcc.md
-      - name: Publish to Job Summary
-        run: |
-          {
-            echo "## Linux ARM64 (Neoverse, GCC)"
-            echo ""
-            echo "### a2-example.nam"
-            cat bench-results/nam_bench_a2-example_linux-arm64-gcc.md
-            echo ""
-            echo "### test-amp-and-cab.nam"
-            cat bench-results/nam_bench_amp-and-cab_linux-arm64-gcc.md
-          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Build and benchmark
+        env:
+          CC: gcc
+          CXX: g++
+        run: bash benchmarks/run_arm64_ci_bench.sh "Linux ARM64 (Neoverse, GCC)" "linux-arm64-gcc" "${{ inputs.runs }}" "${{ inputs.seconds }}" "${{ inputs.compare_base }}" "${{ github.ref_name }}"
       - name: Upload benchmark logs
         uses: actions/upload-artifact@v4
         with:
           name: arm64-bench-linux-arm64-gcc
+          path: bench-results/
+
+  bench-linux-arm64-clang:
+    name: Benchmark (Linux ARM64, Clang)
+    if: inputs.runner == 'all' || inputs.runner == 'linux-arm64' || inputs.runner == 'linux-arm64-clang'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install NumPy
+        run: python3 -m pip install numpy
+      - name: Build and benchmark
+        env:
+          CC: clang
+          CXX: clang++
+        run: bash benchmarks/run_arm64_ci_bench.sh "Linux ARM64 (Neoverse, Clang)" "linux-arm64-clang" "${{ inputs.runs }}" "${{ inputs.seconds }}" "${{ inputs.compare_base }}" "${{ github.ref_name }}"
+      - name: Upload benchmark logs
+        uses: actions/upload-artifact@v4
+        with:
+          name: arm64-bench-linux-arm64-clang
           path: bench-results/
 
   bench-macos-arm64:
@@ -77,35 +91,17 @@ jobs:
       - uses: actions/checkout@v6
         with:
           submodules: recursive
+          fetch-depth: 0
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Install NumPy
         run: python3 -m pip install numpy
-      - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DNAMTURBO_BASELINE=ON -DNAMTURBO_WERROR=ON
-      - name: Build benchmark targets
-        run: cmake --build build --target nam_bench precision_probe two_instance --parallel
-      - name: Run precision probe vs NAM Core
-        run: |
-          mkdir -p bench-results
-          ./build/precision_probe tests/data/a2-example.nam 1.0 --check | tee bench-results/precision_full_macos-arm64-clang.log
-          ./build/precision_probe tests/data/a2-example.nam 0.0 --check | tee bench-results/precision_lite_macos-arm64-clang.log
-      - name: Run nam_bench vs NAM Core
-        run: |
-          ./build/nam_bench --model tests/data/a2-example.nam --buffers 32,64,128,256 --runs ${{ inputs.runs }} --seconds ${{ inputs.seconds }} | tee bench-results/nam_bench_a2-example_macos-arm64-clang.md
-          ./build/nam_bench --model tests/data/test-amp-and-cab.nam --buffers 32,64,128,256 --runs ${{ inputs.runs }} --seconds ${{ inputs.seconds }} | tee bench-results/nam_bench_amp-and-cab_macos-arm64-clang.md
-      - name: Publish to Job Summary
-        run: |
-          {
-            echo "## macOS ARM64 (Apple Silicon)"
-            echo ""
-            echo "### a2-example.nam"
-            cat bench-results/nam_bench_a2-example_macos-arm64-clang.md
-            echo ""
-            echo "### test-amp-and-cab.nam"
-            cat bench-results/nam_bench_amp-and-cab_macos-arm64-clang.md
-          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Build and benchmark
+        env:
+          CC: clang
+          CXX: clang++
+        run: bash benchmarks/run_arm64_ci_bench.sh "macOS ARM64 (Apple Silicon)" "macos-arm64-clang" "${{ inputs.runs }}" "${{ inputs.seconds }}" "${{ inputs.compare_base }}" "${{ github.ref_name }}"
       - name: Upload benchmark logs
         uses: actions/upload-artifact@v4
         with:

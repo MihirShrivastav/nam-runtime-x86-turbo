@@ -11,10 +11,20 @@
   #include <windows.h>
 #elif defined(__linux__)
   #include <sched.h>
+#elif defined(__APPLE__)
+  #include <pthread/qos.h>
 #endif
 
 namespace namturbo
 {
+// Request high-performance P-core scheduling on Apple Silicon where explicit core pinning is unavailable.
+inline void promote_bench_thread()
+{
+#if defined(__APPLE__)
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+}
+
 // Returns false if the platform has no pinning or the OS refuses (for example, the core does not exist).
 inline bool pin_to_core(int core)
 {
