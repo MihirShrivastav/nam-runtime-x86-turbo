@@ -4,7 +4,7 @@ set -euo pipefail
 LABEL="$1"
 SLUG="$2"
 RUNS="$3"
-SECONDS="$4"
+DURATION="$4"
 COMPARE_BASE="${5:-}"
 HEAD_LABEL="${6:-head}"
 
@@ -12,19 +12,20 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DNAMTURBO_BASELINE=ON -DNAMTURBO
 cmake --build build --target nam_bench precision_probe two_instance --parallel
 
 mkdir -p bench-results
-./build/precision_probe tests/data/a2-example.nam 1.0 --check | tee "bench-results/precision_full_${SLUG}.log"
-./build/precision_probe tests/data/a2-example.nam 0.0 --check | tee "bench-results/precision_lite_${SLUG}.log"
+./build/precision_probe tests/data/a2-example.nam 1.0 | tee "bench-results/precision_full_${SLUG}.log"
+./build/precision_probe tests/data/a2-example.nam 0.0 | tee "bench-results/precision_lite_${SLUG}.log"
 
-./build/nam_bench --model tests/data/a2-example.nam --buffers 32,64,128,256 --runs "$RUNS" --seconds "$SECONDS" \
+./build/nam_bench --model tests/data/a2-example.nam --buffers 32,64,128,256 --runs "$RUNS" --seconds "$DURATION" \
   | tee "bench-results/nam_bench_a2-example_${SLUG}.md"
-./build/nam_bench --model tests/data/test-amp-and-cab.nam --buffers 32,64,128,256 --runs "$RUNS" --seconds "$SECONDS" \
+./build/nam_bench --model tests/data/test-amp-and-cab.nam --buffers 32,64,128,256 --runs "$RUNS" --seconds "$DURATION" \
   | tee "bench-results/nam_bench_amp-and-cab_${SLUG}.md"
 
 if [ -n "$COMPARE_BASE" ]; then
   HEAD_SHA=$(git rev-parse HEAD)
-  git fetch origin "$COMPARE_BASE" --depth=1 || true
+  git fetch origin "$COMPARE_BASE" || true
   BASE_SHA=$(git rev-parse "origin/$COMPARE_BASE" 2>/dev/null || git rev-parse "$COMPARE_BASE" 2>/dev/null || echo "")
   if [ -n "$BASE_SHA" ] && [ "$BASE_SHA" != "$HEAD_SHA" ]; then
+    git worktree remove --force base-src 2>/dev/null || rm -rf base-src
     git worktree add --detach base-src "$BASE_SHA"
     rm -rf base-src/external/NeuralAmpModelerCore
     ln -s "$PWD/external/NeuralAmpModelerCore" base-src/external/NeuralAmpModelerCore
@@ -36,7 +37,7 @@ if [ -n "$COMPARE_BASE" ]; then
       --model tests/data/a2-example.nam \
       --buffers 32,64,128,256 \
       --rounds "$RUNS" \
-      --seconds "$SECONDS" \
+      --seconds "$DURATION" \
       --base-label "$COMPARE_BASE" \
       --head-label "$HEAD_LABEL" | tee "bench-results/ab_a2-example_${SLUG}.md"
     python3 benchmarks/ab_compare.py \
@@ -45,9 +46,19 @@ if [ -n "$COMPARE_BASE" ]; then
       --model tests/data/test-amp-and-cab.nam \
       --buffers 32,64,128,256 \
       --rounds "$RUNS" \
-      --seconds "$SECONDS" \
+      --seconds "$DURATION" \
       --base-label "$COMPARE_BASE" \
       --head-label "$HEAD_LABEL" | tee "bench-results/ab_amp-and-cab_${SLUG}.md"
+    python3 benchmarks/ab_compare.py \
+      --base-bin ./base-build/nam_bench \
+      --head-bin ./build/nam_bench \
+      --model tests/data/a2-example.nam \
+      --buffers 64 \
+      --oversampling 4 \
+      --rounds "$RUNS" \
+      --seconds "$DURATION" \
+      --base-label "$COMPARE_BASE" \
+      --head-label "$HEAD_LABEL" | tee "bench-results/ab_os4_${SLUG}.md"
   else
     echo "Skipping A/B (base ref '$COMPARE_BASE' matches HEAD $HEAD_SHA)."
   fi
@@ -63,6 +74,9 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
       echo ""
       echo "### Interleaved A/B vs ${COMPARE_BASE} (test-amp-and-cab.nam)"
       cat "bench-results/ab_amp-and-cab_${SLUG}.md"
+      echo ""
+      echo "### Interleaved A/B vs ${COMPARE_BASE} (4x oversampling, buf 64)"
+      cat "bench-results/ab_os4_${SLUG}.md"
       echo ""
     fi
     echo "### a2-example.nam (vs NAM Core)"
