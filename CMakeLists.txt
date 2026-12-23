@@ -96,6 +96,14 @@ if(NAMTURBO_IS_X86)
   else()
     set_source_files_properties(src/a2_avx2.cpp src/a2_lite_avx2.cpp src/resampler.cpp src/linear_engine.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
   endif()
+elseif(NAMTURBO_IS_ARM64 AND NOT MSVC)
+  # Preserve strict IEEE-754 NaN/Inf/rounding semantics (never -ffast-math), while letting GCC/Clang
+  # schedule NEON FP without trapping-math barriers and use a modern wide OoO cost model on Linux ARM64
+  # (binary-compatible down to ARMv8.0-A / Raspberry Pi 4).
+  target_compile_options(namturbo PRIVATE -fno-trapping-math -fno-math-errno)
+  if(NOT APPLE)
+    target_compile_options(namturbo PRIVATE -mtune=neoverse-n2)
+  endif()
 endif()
 
 # ---------------------------------------------------------------------------------------------------------------------

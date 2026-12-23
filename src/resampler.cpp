@@ -1196,6 +1196,16 @@ void Oversampler::upsample(const float* in, int n, float* const* phases)
       _mm256_storeu_ps(p1 + i, _mm256_castsi256_ps(_mm256_permute4x64_epi64(_mm256_castps_si256(_mm256_shuffle_ps(o0, o1, 0x88)), 0xD8)));
       _mm256_storeu_ps(p3 + i, _mm256_castsi256_ps(_mm256_permute4x64_epi64(_mm256_castps_si256(_mm256_shuffle_ps(o0, o1, 0xDD)), 0xD8)));
     }
+#elif defined(NAMTURBO_ARCH_ARM64)
+    for (; i + 4 <= piece; i += 4)
+    {
+      const float32x4x2_t ev = vld2q_f32(e + 2 * i);
+      const float32x4x2_t ov = vld2q_f32(o + 2 * i);
+      vst1q_f32(p0 + i, ev.val[0]);
+      vst1q_f32(p2 + i, ev.val[1]);
+      vst1q_f32(p1 + i, ov.val[0]);
+      vst1q_f32(p3 + i, ov.val[1]);
+    }
 #endif
     for (; i < piece; ++i)
     {
@@ -1240,6 +1250,17 @@ void Oversampler::downsample(const float* const* phases, int n, float* out)
       _mm256_storeu_ps(o + 2 * k,     _mm256_permute2f128_ps(olo, ohi, 0x20));
       _mm256_storeu_ps(o + 2 * k + 8, _mm256_permute2f128_ps(olo, ohi, 0x31));
     }
+#elif defined(NAMTURBO_ARCH_ARM64)
+    for (; k + 4 <= piece; k += 4)
+    {
+      float32x4x2_t ev, ov;
+      ev.val[0] = vld1q_f32(p0 + k);
+      ev.val[1] = vld1q_f32(p2 + k);
+      ov.val[0] = vld1q_f32(p1 + k);
+      ov.val[1] = vld1q_f32(p3 + k);
+      vst2q_f32(e + 2 * k, ev);
+      vst2q_f32(o + 2 * k, ov);
+    }
 #endif
     for (; k < piece; ++k)
     {
@@ -1254,7 +1275,22 @@ void Oversampler::downsample(const float* const* phases, int n, float* out)
     const float* d = down96_.data();
     float* m0 = mid0_.data();
     float* m1 = mid1_.data();
-    for (int i = 0; i < piece; ++i)
+    int i = 0;
+#if defined(NAMTURBO_ARCH_ARM64)
+    if (piece >= 4)
+    {
+      float32x4_t prev_v = vdupq_n_f32(prev);
+      for (; i + 4 <= piece; i += 4)
+      {
+        const float32x4x2_t dv = vld2q_f32(d + 2 * i);
+        vst1q_f32(m1 + i, dv.val[0]);
+        vst1q_f32(m0 + i, vextq_f32(prev_v, dv.val[1], 3));
+        prev_v = dv.val[1];
+      }
+      prev = vgetq_lane_f32(prev_v, 3);
+    }
+#endif
+    for (; i < piece; ++i)
     {
       m0[i] = prev;
       m1[i] = d[2 * i];
@@ -1450,6 +1486,16 @@ void convert_f64_to_f32_simd(const double* NAMTURBO_RESTRICT src, float* NAMTURB
   }
   for (; i + 4 <= n; i += 4)
     _mm_storeu_ps(dst + i, _mm256_cvtpd_ps(_mm256_loadu_pd(src + i)));
+#elif defined(NAMTURBO_ARCH_ARM64)
+  for (; i + 8 <= n; i += 8)
+  {
+    const float32x4_t v0 = vcvt_high_f32_f64(vcvt_f32_f64(vld1q_f64(src + i)),     vld1q_f64(src + i + 2));
+    const float32x4_t v1 = vcvt_high_f32_f64(vcvt_f32_f64(vld1q_f64(src + i + 4)), vld1q_f64(src + i + 6));
+    vst1q_f32(dst + i,     v0);
+    vst1q_f32(dst + i + 4, v1);
+  }
+  for (; i + 4 <= n; i += 4)
+    vst1q_f32(dst + i, vcvt_high_f32_f64(vcvt_f32_f64(vld1q_f64(src + i)), vld1q_f64(src + i + 2)));
 #endif
   for (; i < n; ++i)
     dst[i] = static_cast<float>(src[i]);
@@ -1467,6 +1513,22 @@ void convert_f32_to_f64_simd(const float* NAMTURBO_RESTRICT src, double* NAMTURB
   }
   for (; i + 4 <= n; i += 4)
     _mm256_storeu_pd(dst + i, _mm256_cvtps_pd(_mm_loadu_ps(src + i)));
+#elif defined(NAMTURBO_ARCH_ARM64)
+  for (; i + 8 <= n; i += 8)
+  {
+    const float32x4_t v0 = vld1q_f32(src + i);
+    const float32x4_t v1 = vld1q_f32(src + i + 4);
+    vst1q_f64(dst + i,     vcvt_f64_f32(vget_low_f32(v0)));
+    vst1q_f64(dst + i + 2, vcvt_high_f64_f32(v0));
+    vst1q_f64(dst + i + 4, vcvt_f64_f32(vget_low_f32(v1)));
+    vst1q_f64(dst + i + 6, vcvt_high_f64_f32(v1));
+  }
+  for (; i + 4 <= n; i += 4)
+  {
+    const float32x4_t v0 = vld1q_f32(src + i);
+    vst1q_f64(dst + i,     vcvt_f64_f32(vget_low_f32(v0)));
+    vst1q_f64(dst + i + 2, vcvt_high_f64_f32(v0));
+  }
 #endif
   for (; i < n; ++i)
     dst[i] = static_cast<double>(src[i]);
