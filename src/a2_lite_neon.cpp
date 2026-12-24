@@ -285,6 +285,13 @@ NAMTURBO_FORCEINLINE NAMTURBO_NO_SCHED1 void layer_tile(
                           float32x4_t v0_, float32x4_t v1_, float32x4_t v2_, float32x4_t v3_,
                           float32x4_t v4_, float32x4_t v5_, float32x4_t v6_, float32x4_t v7_) noexcept
   {
+    (void)v1_;
+    (void)v2_;
+    (void)v3_;
+    (void)v4_;
+    (void)v5_;
+    (void)v6_;
+    (void)v7_;
     float* NAMTURBO_RESTRICT hs_c = HS + c * Mp + off;
     if constexpr (First)
     {
