@@ -28,14 +28,6 @@
 #include "cpu_features.h"
 #include "engine_util.h"
 
-// GCC's pre-RA scheduler (sched1) can hoist history loads across the 24 accumulators in FV=8
-// tiles and trigger vector register spills; post-RA sched2 remains enabled.
-#if defined(__GNUC__) && !defined(__clang__)
-#define NAMTURBO_NO_SCHED1 __attribute__((optimize("no-schedule-insns")))
-#else
-#define NAMTURBO_NO_SCHED1
-#endif
-
 namespace namturbo
 {
 namespace
@@ -529,11 +521,18 @@ public:
     process_multi(in_ptrs, out_ptrs, n);
   }
 
-  NAMTURBO_NO_SCHED1 void process_multi(const float* const* in, float* const* out, int n) override
+  void process_multi(const float* const* in, float* const* out, int n) override
   {
     if (!in || !out || n < 1 || n > M_)
       throw std::invalid_argument("A2LiteNeon::process: n outside 1..max_block (was reset() called?)");
     ScopedNoDenormals no_denormals;
+    process_multi_inner(in, out, n);
+  }
+
+  NAMTURBO_NO_SCHED1 void process_multi_inner(const float* const* in, float* const* out, int n) override
+  {
+    if (!in || !out || n < 1 || n > M_)
+      throw std::invalid_argument("A2LiteNeon::process: n outside 1..max_block (was reset() called?)");
     const PackedA2Lite& P = *packed_;
     const int in_ch = P.in_channels;
     const int out_ch = P.out_channels;

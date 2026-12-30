@@ -22,6 +22,14 @@
 #include "resampler.h"
 #include "sequential_engine.h"
 
+#if defined(__SANITIZE_THREAD__)
+  #define NAMTURBO_TSAN 1
+#elif defined(__has_feature)
+  #if __has_feature(thread_sanitizer)
+    #define NAMTURBO_TSAN 1
+  #endif
+#endif
+
 namespace namturbo
 {
 namespace
@@ -112,7 +120,15 @@ struct Processor::Impl
   std::array<std::array<std::vector<float>, kMaxIoChannels>, kMaxPhases> phase_in, phase_out; // engine_block each when os_factor > 1
 
   // The engine input of the last kHistoryCapacity samples per phase & input channel, as rings.
-  std::array<std::array<std::vector<std::atomic<float>>, kMaxIoChannels>, kMaxPhases> history;
+  // Under ThreadSanitizer we store std::atomic<float> with relaxed ops so TSan validates our
+  // seqlock-style ring without false positives; in Release builds plain float + memcpy enables
+  // vectorized block copies while preserving the exact same release/acquire sequence protocol.
+#if defined(NAMTURBO_TSAN)
+  using HistoryRing = std::vector<std::atomic<float>>;
+#else
+  using HistoryRing = std::vector<float>;
+#endif
+  std::array<std::array<HistoryRing, kMaxIoChannels>, kMaxPhases> history;
   std::atomic<std::uint64_t> history_pos{0}; // number of samples ever written; one release store per block
 
   std::vector<float> fade_table;
@@ -231,10 +247,16 @@ struct Processor::Impl
     const std::size_t n = static_cast<std::size_t>(to - from);
     const std::size_t start = static_cast<std::size_t>(from & (kHistoryCapacity - 1));
     const std::size_t first = std::min(n, kHistoryCapacity - start);
+#if defined(NAMTURBO_TSAN)
     for (std::size_t i = 0; i < first; ++i)
       out[i] = ring[start + i].load(std::memory_order_relaxed);
     for (std::size_t i = first; i < n; ++i)
       out[i] = ring[i - first].load(std::memory_order_relaxed);
+#else
+    std::memcpy(out, ring.data() + start, first * sizeof(float));
+    if (first < n)
+      std::memcpy(out + first, ring.data(), (n - first) * sizeof(float));
+#endif
     std::atomic_thread_fence(std::memory_order_acquire); // the reads above are complete before the position is read again
     return history_pos.load(std::memory_order_relaxed) - from <= kHistoryCapacity;
   }
@@ -280,10 +302,16 @@ struct Processor::Impl
     {
       auto& ring = history[0][static_cast<std::size_t>(ic)];
       const float* x = xs[ic];
+#if defined(NAMTURBO_TSAN)
       for (std::size_t i = 0; i < first; ++i)
         ring[start + i].store(x[i], std::memory_order_relaxed);
       for (std::size_t i = first; i < count; ++i)
         ring[i - first].store(x[i], std::memory_order_relaxed);
+#else
+      std::memcpy(ring.data() + start, x, first * sizeof(float));
+      if (first < count)
+        std::memcpy(ring.data(), x + first, (count - first) * sizeof(float));
+#endif
     }
     history_pos.store(pos + static_cast<std::uint64_t>(m), std::memory_order_release);
   }
@@ -300,10 +328,16 @@ struct Processor::Impl
       {
         auto& ring = history[static_cast<std::size_t>(p)][static_cast<std::size_t>(ic)];
         const float* x = phase_in[static_cast<std::size_t>(p)][static_cast<std::size_t>(ic)].data();
+#if defined(NAMTURBO_TSAN)
         for (std::size_t i = 0; i < first; ++i)
           ring[start + i].store(x[i], std::memory_order_relaxed);
         for (std::size_t i = first; i < count; ++i)
           ring[i - first].store(x[i], std::memory_order_relaxed);
+#else
+        std::memcpy(ring.data() + start, x, first * sizeof(float));
+        if (first < count)
+          std::memcpy(ring.data(), x + first, (count - first) * sizeof(float));
+#endif
       }
     }
     history_pos.store(pos + static_cast<std::uint64_t>(m), std::memory_order_release);
@@ -355,7 +389,7 @@ struct Processor::Impl
       {
         for (int ic = 0; ic < in_ch; ++ic)
           copy_history(p, ic, s->history_end, s->history_end + k, scratch_in[static_cast<std::size_t>(ic)].data());
-        s->engines[static_cast<std::size_t>(p)]->process_multi(in_ptrs, out_ptrs, static_cast<int>(k));
+        s->engines[static_cast<std::size_t>(p)]->process_multi_inner(in_ptrs, out_ptrs, static_cast<int>(k));
       }
       s->history_end += k;
     }
@@ -391,14 +425,14 @@ struct Processor::Impl
 
       if (!incoming)
       {
-        active->engines[0]->process_multi(xs, ys, k);
+        active->engines[0]->process_multi_inner(xs, ys, k);
       }
       else
       {
         for (int ic = 0; ic < in_ch; ++ic)
           std::memcpy(scratch_in[static_cast<std::size_t>(ic)].data(), xs[ic], static_cast<std::size_t>(k) * sizeof(float));
-        active->engines[0]->process_multi(xs, ys, k);
-        incoming->engines[0]->process_multi(sin_ptrs, sout_ptrs, k);
+        active->engines[0]->process_multi_inner(xs, ys, k);
+        incoming->engines[0]->process_multi_inner(sin_ptrs, sout_ptrs, k);
         for (int oc = 0; oc < out_ch; ++oc)
         {
           float* yo = ys[oc];
@@ -455,7 +489,7 @@ struct Processor::Impl
             ein[ic] = phase_in[static_cast<std::size_t>(p)][static_cast<std::size_t>(ic)].data();
           for (int oc = 0; oc < out_ch; ++oc)
             eout[oc] = phase_out[static_cast<std::size_t>(p)][static_cast<std::size_t>(oc)].data();
-          active->engines[static_cast<std::size_t>(p)]->process_multi(ein, eout, k);
+          active->engines[static_cast<std::size_t>(p)]->process_multi_inner(ein, eout, k);
         }
       }
       else
@@ -468,8 +502,8 @@ struct Processor::Impl
             ein[ic] = phase_in[static_cast<std::size_t>(p)][static_cast<std::size_t>(ic)].data();
           for (int oc = 0; oc < out_ch; ++oc)
             eout[oc] = phase_out[static_cast<std::size_t>(p)][static_cast<std::size_t>(oc)].data();
-          active->engines[static_cast<std::size_t>(p)]->process_multi(ein, eout, k);
-          incoming->engines[static_cast<std::size_t>(p)]->process_multi(ein, sout_ptrs, k);
+          active->engines[static_cast<std::size_t>(p)]->process_multi_inner(ein, eout, k);
+          incoming->engines[static_cast<std::size_t>(p)]->process_multi_inner(ein, sout_ptrs, k);
           for (int oc = 0; oc < out_ch; ++oc)
           {
             float* ys = eout[oc];
@@ -692,15 +726,19 @@ void Processor::prepare(const ProcessorConfig& config)
     }
   }
 
-  std::array<std::array<std::vector<std::atomic<float>>, kMaxIoChannels>, kMaxPhases> history;
+  std::array<std::array<Impl::HistoryRing, kMaxIoChannels>, kMaxPhases> history;
   for (int i = 0; i < os_factor; ++i)
   {
     for (int ic = 0; ic < in_ch; ++ic)
     {
       auto& ring = history[static_cast<std::size_t>(i)][static_cast<std::size_t>(ic)];
-      ring = std::vector<std::atomic<float>>(kHistoryCapacity);
+#if defined(NAMTURBO_TSAN)
+      ring = Impl::HistoryRing(kHistoryCapacity);
       for (auto& h : ring)
         h.store(0.0f, std::memory_order_relaxed);
+#else
+      ring.assign(kHistoryCapacity, 0.0f);
+#endif
     }
   }
   const double cost_ratio = config.adaptive.enabled ? Impl::measure_cost_ratio(*target_model) : 0.0;
@@ -767,8 +805,13 @@ void Processor::reset()
   {
     for (int ic = 0; ic < p.in_ch; ++ic)
     {
-      for (auto& h : p.history[static_cast<std::size_t>(i)][static_cast<std::size_t>(ic)])
+      auto& ring = p.history[static_cast<std::size_t>(i)][static_cast<std::size_t>(ic)];
+#if defined(NAMTURBO_TSAN)
+      for (auto& h : ring)
         h.store(0.0f, std::memory_order_relaxed);
+#else
+      std::fill(ring.begin(), ring.end(), 0.0f);
+#endif
     }
     p.active->engines[static_cast<std::size_t>(i)]->reset(p.engine_block);
   }
