@@ -49,6 +49,9 @@ def main() -> int:
     v140 = RESULTS / "V140.md"
     if v140.exists():
         report = report.rstrip("\n") + "\n\n" + v140.read_text(encoding="utf-8").strip() + "\n"
+    arm64 = RESULTS / "ARM64.md"
+    if arm64.exists():
+        report = report.rstrip("\n") + "\n\n" + arm64.read_text(encoding="utf-8").strip() + "\n"
     (ROOT / "docs" / "RESULTS.md").write_text(report, encoding="utf-8", newline="\n")
     run([str(p) for p in jsons if p.stem.endswith("_48000")] + ["--readme", str(ROOT / "README.md")])
     return 0

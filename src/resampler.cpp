@@ -132,7 +132,7 @@ inline float dot_product(const float* x, const float* c, int n)
 // Uses vextq_f32 to slide both forward (bp) and backward (bm) windows in registers:
 // 3 vector loads per 4 taps instead of 36 loads. The k + 5 <= M guard ensures m0 = b - M - k - 4
 // never underflows ring_.data() even when oldest == 0 and t == 0.
-NAMTURBO_FORCEINLINE void halfband_sym_fir_16_neon(const float* NAMTURBO_RESTRICT b,
+NAMTURBO_FORCEINLINE NAMTURBO_NO_SCHED1 void halfband_sym_fir_16_neon(const float* NAMTURBO_RESTRICT b,
                                                    const float* NAMTURBO_RESTRICT cf,
                                                    int M,
                                                    float32x4_t& acc0, float32x4_t& acc1,
@@ -346,7 +346,7 @@ void HalfBandUp2x::write_ring(const float* src, int n)
   mirrored_ring_write(ring_.data(), R_, mask_, mirror_, pos_, src, n);
 }
 
-void HalfBandUp2x::process_split_piece(const float* in, int n, float* even_out, float* odd_out)
+NAMTURBO_NO_SCHED1 void HalfBandUp2x::process_split_piece(const float* in, int n, float* even_out, float* odd_out)
 {
   const std::uint32_t block_start = pos_;
   write_ring(in, n);
@@ -453,7 +453,7 @@ void HalfBandUp2x::process_split(const float* in, int n, float* even_out, float*
   }
 }
 
-void HalfBandUp2x::process_interleaved_piece(const float* in, int n, float* out2x)
+NAMTURBO_NO_SCHED1 void HalfBandUp2x::process_interleaved_piece(const float* in, int n, float* out2x)
 {
   const std::uint32_t block_start = pos_;
   write_ring(in, n);
@@ -634,7 +634,7 @@ void HalfBandDown2x::write_ring(float* ring, int R, std::uint32_t mask, int mirr
   mirrored_ring_write(ring, R, mask, mirror, pos, src, n);
 }
 
-void HalfBandDown2x::process_split_piece(const float* even_in, const float* odd_in, int n, float* out)
+NAMTURBO_NO_SCHED1 void HalfBandDown2x::process_split_piece(const float* even_in, const float* odd_in, int n, float* out)
 {
   const std::uint32_t start0 = pos0_;
   write_ring(ring0_.data(), R0_, mask0_, mirror0_, pos0_, even_in, n);
@@ -747,7 +747,7 @@ void HalfBandDown2x::process_split(const float* even_in, const float* odd_in, in
   }
 }
 
-int HalfBandDown2x::process_interleaved(const float* in2x, int n_in, float* out)
+NAMTURBO_NO_SCHED1 int HalfBandDown2x::process_interleaved(const float* in2x, int n_in, float* out)
 {
   int produced = 0;
   const int max_in_piece = 2 * max_out_block_ - 1; // guarantees n0 <= max_out_block_ and n1 <= max_out_block_
@@ -946,7 +946,7 @@ void PolyphaseStage::reset()
   phase_ = 0;
 }
 
-int PolyphaseStage::process_piece(const float* in, int n, float* out)
+NAMTURBO_NO_SCHED1 int PolyphaseStage::process_piece(const float* in, int n, float* out)
 {
   const int history = taps_per_phase_ - 1;
   const std::uint32_t block_start = pos_;

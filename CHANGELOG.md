@@ -7,6 +7,38 @@ The version is defined in `include/namturbo/version.h`.
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-30
+
+### Added
+
+- **Native ARM64 / AArch64 NEON + FMA support** across **macOS Apple Silicon (M1–M4)**, **Linux ARM64 (ARMv8.0-A+ / Neoverse / Cortex-A / Raspberry Pi 4–5)**, and **Windows ARM64 (Snapdragon / Oryon)** with zero public API changes:
+  - Cross-architecture abstraction (`src/arch.h`), ARM64 CPU detection (`src/cpu_features.cpp`), `FPCR.FZ` flush-to-zero denormal control (`src/engine_util.h`), and CMake target-architecture selection (`CMakeLists.txt`).
+  - Full 12-job CI matrix covering macOS Apple Silicon, Linux ARM64 (GCC & Clang), Windows ARM64 (MSVC), x64 (Windows/Linux MSVC, clang-cl, GCC, Clang), ASan/UBSan, and TSan, plus a same-runner interleaved A/B benchmark workflow (`.github/workflows/bench-arm64.yml`, `benchmarks/ab_compare.py`).
+
+### Performance
+
+- **A2-Full NEON Channel-Major engine** (`src/a2_neon.cpp`):
+  - Channel-major layout (`[channel 0..7][time]`, `FV = 2` = 8 frames/tile, 16 independent FMA chains in 20/32 vector registers) saturating both 4-pipe Apple Silicon and 2-pipe Neoverse/Cortex-A cores with zero inner-loop spills across AppleClang, Clang, GCC, and MSVC.
+  - `DirectZeroFirst` hardware FMA accumulation (eliminating 19,968 two-level `fadd` ops/block while achieving `-130.0 dB` to `-132.1 dB` ESR vs NAM Core and matching/beating NAM Core on 20-level DC precision), fused 4-channel-at-a-time `1x1` residual epilogue (eliminating `A_` buffer), zero-reduction 32-frame vectorized head (`head_tile<8>` / stereo `head_tile_2oc<4>`, eliminating `Y_` buffer and horizontal reductions), L1D 4 KB/16 KB conflict-free ring stride guard, and GCC `no-schedule-insns` (`NAMTURBO_NO_SCHED1`).
+- **A2-Lite NEON engine** (`src/a2_lite_neon.cpp`, `src/a2_packed.h`):
+  - 32-frame channel-major tiles (`FV = 8`, 27/32 vector registers, zero spills), 16-byte aligned weight tables (`W_pad4`, `l1x1_t`, `head_w_pad4`) with lane-indexed `vfmaq_laneq_f32`, channel-outer epilogue with paired `ldp/stp q` streaming, and fused stereo head.
+- **Linear FIR, RFFT & Resampler NEON + AVX2 optimizations** (`src/linear_engine.cpp`, `src/resampler.cpp`):
+  - ARM64 register-carried 4-tap/8-tap `vextq_f32` + `vfmaq_laneq_f32` sliding windows for mono/stereo Direct FIR (`fir_direct_avx2`, `fir_direct_1to2_avx2`), symmetric half-band 2x/4x oversamplers (`HalfBandUp2x`, `HalfBandDown2x`), and 48<->96 kHz polyphase stages, plus NEON `vld2q_f32` de-interleaving and `f64 <-> f32` conversions.
+  - Vectorized `RealFft512` Stage 0 butterflies (NEON `vld4q_f32`/`vst4q_f32` on ARM64, SSE `_MM_TRANSPOSE4_PS` on x86-64) and vectorized RFFT unpack/pack loops (`k = 1..127`) on both ARM64 and x86-64.
+- **Processor audio-thread polish** (`src/processor.cpp`, `src/a2_engine.h`, `src/sequential_engine.cpp`):
+  - Single `ScopedNoDenormals` guard per audio callback (`process_multi_inner`), eliminating redundant `FPCR`/`MXCSR` reads across 2x/4x oversampling phases and `Sequential` stages.
+  - TSan-guarded `std::memcpy` ring history fast path in `Processor` (vectorized block copies in Release builds; relaxed `std::atomic<float>` preserved under ThreadSanitizer).
+
+### Benchmark Highlights (ARM64 vs `NeuralAmpModelerCore v0.7.0`, 48 kHz)
+
+- **macOS ARM64 (Apple Silicon, AppleClang):**
+  - **A2-Full:** **2.6x–3.0x faster** (`19.7 us` / 68x RT at buf 64, `-63%` to `-67%` CPU).
+  - **A2-Lite:** **2.1x–2.4x faster** (`3.5–3.6 us` / 370x–376x RT at buf 64, `-53%` to `-59%` CPU).
+  - **4x Oversampling (buf 64):** A2-Full `87.1 us` (15.3x RT), A2-Lite `16.2 us` (82.5x RT).
+- **Linux ARM64 (Neoverse N2, Clang / GCC):**
+  - **A2-Full:** **2.2x–2.7x faster** on Clang (`34.5 us` / 39x RT at buf 64) and **2.0x–2.4x faster** on GCC (`35.4 us` / 38x RT at buf 64).
+  - **A2-Lite:** **2.1x faster** on Clang (`6.4 us` / 208x RT at buf 64) and **3.0x–3.1x faster** on GCC (`6.7 us` / 198x RT at buf 64).
+
 ## [1.4.0] - 2026-12-21
 
 ### Performance

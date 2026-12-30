@@ -28,6 +28,16 @@
   #define NAMTURBO_RESTRICT __restrict__
 #endif
 
+// GCC's pre-RA scheduler (sched1) can hoist loads across wide NEON tiles and trigger vector spills;
+// post-RA sched2 remains enabled for target-specific latency scheduling.
+#if !defined(NAMTURBO_NO_SCHED1)
+  #if defined(__GNUC__) && !defined(__clang__)
+    #define NAMTURBO_NO_SCHED1 __attribute__((optimize("no-schedule-insns")))
+  #else
+    #define NAMTURBO_NO_SCHED1
+  #endif
+#endif
+
 namespace namturbo
 {
 namespace engine_util

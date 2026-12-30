@@ -1,10 +1,10 @@
 # namturbo
 
-Runtime for Neural Amp Modeler (NAM) A2 models on x86-64 CPUs with AVX2 and FMA.
+High-efficiency real-time runtime for Neural Amp Modeler (NAM) A2, `Linear`, and `Sequential` models on **x86-64 (AVX2 + FMA)** and **ARM64 / AArch64 (NEON + FMA — Apple Silicon, Linux ARM64, Windows ARM64)**.
 
 ## Overview
 
-namturbo executes NAM A2 models (A2-Full and A2-Lite), `Linear` (FIR / IR) models, and composite `Sequential` chains — in mono or multichannel (up to 8 channels, including `1->2` mono-to-stereo and `2->2` stereo-to-stereo) — in real time. Inference is **3.2x to 8.4x faster** than the NAM Core `v0.7.0` A2 fast path on mono A2, **6.7x to 10.9x faster** on `Linear` partitioned FFT IRs & 1s reverbs, **3.7x to 7.9x faster** on `Sequential` amp+cab chains, and up to **21x faster** on multichannel A2-Lite (see [Results](#results)). The library is written in C++20, has no external dependencies at run time, and is built with CMake.
+namturbo executes NAM A2 models (A2-Full and A2-Lite), `Linear` (FIR / IR) models, and composite `Sequential` chains — in mono or multichannel (up to 8 channels, including `1->2` mono-to-stereo and `2->2` stereo-to-stereo) — in real time across x86-64 and ARM64. On **x86-64**, inference is **3.2x to 8.4x faster** than the NAM Core `v0.7.0` A2 fast path on mono A2, **6.7x to 10.9x faster** on `Linear` partitioned FFT IRs & 1s reverbs, **3.7x to 7.9x faster** on `Sequential` amp+cab chains, and up to **21x faster** on multichannel A2-Lite. On **ARM64**, inference is **2.6x to 3.0x faster** than NAM Core on Apple Silicon (`19.7 us` / 68x RT for A2-Full and `3.5 us` / 376x RT for A2-Lite at buf 64) and **2.0x to 3.1x faster** on Linux ARM64 (see [Results](#results)). The library is written in C++20, has no external dependencies at run time, and is built with CMake.
 
 The interface consists of `Model` (immutable weights loaded from a `.nam` file) and `Processor` (state and engine for one mono or multichannel stream).
 `Processor::process` and `Processor::process_multi` are real-time safe.
@@ -30,21 +30,13 @@ The interface consists of `Model` (immutable weights loaded from a `.nam` file) 
 
 ## Optimizations
 
-- **A2-Full engine.** One time frame of 8 channels is one 256-bit register. Convolutions use fused multiply-add. Each loaded weight vector is
-  applied to a tile of 6 frames.
-- **A2-Lite engine.** A register holds 8 consecutive frames of one channel, so that all lanes are used with 3 channels. Convolution,
-  activation, head accumulation and residual update are computed per tile, and intermediate values stay in registers.
-- **History rings.** Per-layer power-of-two rings with a mirrored tail. Every tap reads a contiguous window; the inner loops contain no wrap
-  branches.
-- **Two-level accumulation.** The products of one tap are summed first and then added to the running sum. Cost: about 3% of the block time.
-  Effect: the rounding error is 7 dB lower (see [Accuracy](#accuracy)).
-- **Denormals and idle silence.** FTZ and DAZ are set during `process` and the previous state is restored on return. After 6347 consecutive
-  exact-zero samples, silent blocks skip inference and output the exact steady-state silence value (bit-identical on wake-up).
-- **Shared prepacked weights.** Loaded models prepack weights once and share them read-only across stereo processors and 2x/4x oversampling
-  phases.
-- **Resampler.** Rational polyphase filters evaluate only the retained output samples, with AVX2 dot products. Both stages share one design
-  grid, so that the total delay is an integer number of host samples.
-- **Linear & Sequential engines.** Short `Linear` kernels (`<= 512` taps) use output-vectorized AVX2/FMA direct FIR over a contiguous sliding buffer; longer IRs switch automatically to a zero-latency Uniformly Partitioned FFT (`256`-sample AVX2 direct head + `256`-point AVX2 Radix-4 Real-to-Complex RFFT tail with shared multichannel input FFT and branchless 4x-unrolled FDL). `Sequential` chains use 64-byte aligned ping-pong slabs pre-allocated in `reset()` and chain-prewarm across stages for exact parity with NAM Core.
+- **A2-Full engine.** On x86-64 (`a2_avx2.cpp`), one time frame of 8 channels is one 256-bit AVX2 register (`T = 6` frames/tile, two-level FMA accumulation). On ARM64 (`a2_neon.cpp`), a channel-major NEON layout (`4` consecutive frames per 128-bit register, `FV = 2` = 8 frames/tile, 16 independent FMA chains in 20/32 vector registers with `DirectZeroFirst` hardware FMA, fused 4-channel `1x1` residual, and zero-reduction 32-frame head) saturates both 4-pipe Apple Silicon and 2-pipe Neoverse/Cortex-A cores with zero inner-loop spills.
+- **A2-Lite engine.** Channel-major layout (`8` frames/register on AVX2, `4` frames/register and `32` frames/tile on NEON) so all SIMD lanes stay full with 3 channels. Convolution, activation, head accumulation and residual update run fused per tile directly ring-to-ring.
+- **History rings.** Per-layer power-of-two rings with a mirrored tail and L1D conflict-free channel stride guards. Every tap reads a contiguous window; the inner loops contain no wrap branches.
+- **Denormals and idle silence.** FTZ/DAZ (x86 MXCSR) or `FPCR.FZ` (ARM64) is set once per `Processor::process` block and restored on return. After 6347 consecutive exact-zero samples, silent blocks skip inference and output the exact steady-state silence value (bit-identical on wake-up).
+- **Shared prepacked weights.** Loaded models prepack weights once (16B/64B aligned) and share them read-only across stereo processors and 2x/4x oversampling phases.
+- **Resampler.** Rational polyphase filters and symmetric half-band oversamplers use AVX2 (x86-64) or register-carried `vextq_f32` sliding-window NEON (ARM64) kernels. Both stages share one design grid, so the total delay is an exact integer number of host samples.
+- **Linear & Sequential engines.** Short `Linear` kernels (`<= 512` taps) use output-vectorized AVX2 or `vextq_f32` NEON direct FIR over a contiguous sliding buffer; longer IRs switch automatically to a zero-latency Uniformly Partitioned FFT (`256`-sample direct head + `256`-point vectorized Radix-4 Real-to-Complex RFFT tail with shared multichannel input FFT and branchless 4x-unrolled FDL). `Sequential` chains use 64-byte aligned ping-pong slabs pre-allocated in `reset()` and chain-prewarm across stages for exact parity with NAM Core.
 - **Audio thread.** Swaps are prepared on a control thread and published with a single atomic exchange. Retired engines are freed by
   `Processor::service`.
 
@@ -75,6 +67,14 @@ Speed-up over the NAM Core A2 fast path, 48 kHz, model `test-amp-and-cab.nam`, m
 <!-- results:end -->
 
 *Baseline note: Both MSVC 19.44 machines (Intel Core Ultra 5 245K on P-core 0 and AMD Ryzen 5 7535HS on logical core 2) were measured against `NeuralAmpModelerCore v0.7.0` (`98e6836`); the legacy AMD `clang-cl` row reflects `v0.6.0` (`d3189ed`). Prior `v1.2.0`/`v1.3.0` results are archived in [docs/RESULTS-old.md](docs/RESULTS-old.md).*
+
+**ARM64 / AArch64 NEON + FMA (v1.5.0).** Speed-up over the NAM Core `v0.7.0` A2 fast path at 48 kHz (`test-amp-and-cab.nam`, 2.0 s audio, median of 5 runs on GitHub Actions ARM64 runners; full tables including 4x oversampling in [docs/RESULTS.md](docs/RESULTS.md)):
+
+| Platform & Compiler | A2-Full buf 32 / 64 / 128 / 256 | A2-Full p50 @ buf 64 | A2-Lite buf 32 / 64 / 128 / 256 | A2-Lite p50 @ buf 64 |
+|---|---:|---:|---:|---:|
+| **macOS ARM64 (Apple Silicon, AppleClang)** | **3.0x / 2.7x / 2.7x / 2.6x** | **19.7 us** (68x RT) | **2.4x / 2.2x / 2.1x / 2.2x** | **3.6 us** (370x RT) |
+| **Linux ARM64 (Neoverse N2, Clang)** | **2.7x / 2.5x / 2.3x / 2.2x** | **34.5 us** (39x RT) | **2.1x / 2.1x / 2.1x / 2.1x** | **6.4 us** (208x RT) |
+| **Linux ARM64 (Neoverse N2, GCC)** | **2.4x / 2.2x / 2.1x / 2.0x** | **35.4 us** (38x RT) | **3.0x / 3.0x / 3.1x / 3.1x** | **6.7 us** (198x RT) |
 
 **Linear, Sequential & Multichannel (v1.4.0).** Head-to-head against `NeuralAmpModelerCore v0.7.0` (`/O2 /arch:AVX2` + `NAM_ENABLE_A2_FAST`, 48 kHz, MSVC 19.44, Windows 11; full Intel & AMD tables in [docs/RESULTS.md](docs/RESULTS.md)):
 
@@ -145,8 +145,8 @@ Threading, latency, swaps, monitoring and stereo: [docs/integration-guide.md](do
 
 | | |
 |---|---|
-| Processor | x86-64 with AVX2 and FMA (Intel Haswell or newer, AMD Excavator or Zen and newer) |
-| Compiler | C++20: MSVC (Visual Studio 2022), clang-cl, GCC 13 or Clang 18 |
+| Processor | **x86-64** with AVX2 and FMA (Intel Haswell+, AMD Excavator/Zen+), or **ARM64 / AArch64** with NEON + FMA (Apple Silicon M1–M4, Linux ARM64 ARMv8.0-A+, Windows ARM64) |
+| Compiler | C++20: MSVC (Visual Studio 2022), clang-cl, AppleClang, GCC 13+ or Clang 18+ |
 | Build system | CMake 3.16 or newer |
 | Models | NAM A2 models (A2-Full, A2-Lite; plain or slimmable), `Linear` (FIR / IR), and `Sequential` chains (mono or multichannel up to 8 channels). Legacy A1 / LSTM / ConvNet architectures are not supported. |
 
@@ -154,12 +154,13 @@ Threading, latency, swaps, monitoring and stereo: [docs/integration-guide.md](do
 
 | Platform | Status |
 |---|---|
-| Windows 11, AMD Ryzen 5 7535HS, MSVC 19.44 and clang-cl 19.1.5 | Tests and benchmarks passed |
-| Windows 11, Intel Core Ultra 5 245K, MSVC 19.44 | Tests and benchmarks passed |
-| GitHub Actions: Windows Server 2022 (MSVC, clang-cl) and Linux, Ubuntu 24.04 (GCC 13.3, Clang 18.1) | Build with warnings as errors and tests passed; no benchmarks |
-| GitHub Actions: Linux, Ubuntu 24.04, Clang 18.1 | AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer builds passed the tests |
+| Windows 11 x64, AMD Ryzen 5 7535HS (MSVC 19.44, clang-cl 19.1.5) & Intel Core Ultra 5 245K (MSVC 19.44) | Tests and benchmarks passed |
+| GitHub Actions: **macOS ARM64 (Apple Silicon, AppleClang)** | Build (`-Werror`), full test suite, precision checks, and A/B benchmarks passed |
+| GitHub Actions: **Linux ARM64 (Ubuntu 24.04 Neoverse, GCC & Clang)** | Build (`-Werror`), full test suite, precision checks, and A/B benchmarks passed |
+| GitHub Actions: **Windows ARM64 (MSVC)** | Build (`/W4 /WX`) and full test suite passed |
+| GitHub Actions: Windows x64 (MSVC, clang-cl) and Linux x64 (Ubuntu 24.04, GCC & Clang) | Build with warnings as errors and full test suite passed |
+| GitHub Actions: Linux x64 (Clang) ASan + UBSan and TSan | Sanitizer builds passed all tests |
 | macOS (Intel) | Not tested |
-| ARM | Not supported (AVX2 required) |
 
 ## Accuracy
 
@@ -175,7 +176,7 @@ See [docs/accuracy.md](docs/accuracy.md).
 ## Limitations
 
 - A2, `Linear`, and `Sequential` models only (legacy A1 / LSTM / ConvNet architectures are rejected with `ErrorCode::NotA2`).
-- x86-64 with AVX2 and FMA only.
+- Requires x86-64 with AVX2 + FMA or ARM64 (AArch64) with NEON + FMA (32-bit ARMv7 and pre-AVX2 x86 are not supported).
 - Mono models (`1->1`) use `Processor::process` (or two processors sharing one `Model` for dual-mono stereo); native multichannel models (`1->2`, `2->2`, `2->1`, up to 8 channels) use `Processor::process_multi`.
 - A2-Lite has the level of A2-Full but a different waveform: for the model of this repository the error of A2-Lite against A2-Full is -12 dB
   to -17 dB (see [docs/accuracy.md](docs/accuracy.md)). Automatic switching to A2-Lite is disabled by default.

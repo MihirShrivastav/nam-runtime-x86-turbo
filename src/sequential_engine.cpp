@@ -94,22 +94,29 @@ public:
     if (!ready_ || !in || !out || n < 1 || n > max_block_)
       throw std::invalid_argument("SequentialEngine: invalid process call");
     engine_util::ScopedNoDenormals no_denormals;
+    process_multi_inner(in, out, n);
+  }
+
+  void process_multi_inner(const float* const* in, float* const* out, int n) override
+  {
+    if (!ready_ || !in || !out || n < 1 || n > max_block_)
+      throw std::invalid_argument("SequentialEngine: invalid process call");
 
     if (stages_.size() == 1)
     {
-      stages_[0]->process_multi(in, out, n);
+      stages_[0]->process_multi_inner(in, out, n);
       return;
     }
 
-    stages_[0]->process_multi(in, slab_ptrs_[0].data(), n);
+    stages_[0]->process_multi_inner(in, slab_ptrs_[0].data(), n);
     std::size_t cur = 0;
     for (std::size_t i = 1; i + 1 < stages_.size(); ++i)
     {
       const std::size_t next = 1 - cur;
-      stages_[i]->process_multi(slab_ptrs_[cur].data(), slab_ptrs_[next].data(), n);
+      stages_[i]->process_multi_inner(slab_ptrs_[cur].data(), slab_ptrs_[next].data(), n);
       cur = next;
     }
-    stages_.back()->process_multi(slab_ptrs_[cur].data(), out, n);
+    stages_.back()->process_multi_inner(slab_ptrs_[cur].data(), out, n);
   }
 
   int prewarm_samples() const override

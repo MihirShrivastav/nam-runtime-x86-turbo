@@ -681,8 +681,8 @@ static void cpu_and_version()
   std::printf("cpu_and_version\n");
   const CpuSupport c = check_cpu();
   CHECK(c.supported && c.detail.empty());
-  CHECK(std::string(version_string()) == "1.4.0");
-  CHECK(version().major == 1 && version().minor == 4 && version().patch == 0);
+  CHECK(std::string(version_string()) == "1.5.0");
+  CHECK(version().major == 1 && version().minor == 5 && version().patch == 0);
   CHECK(std::string(kPreRelease).empty());
 }
 

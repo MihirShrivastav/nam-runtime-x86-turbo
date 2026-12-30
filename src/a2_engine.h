@@ -40,6 +40,13 @@ public:
     process(in[0], out[0], n);
   }
 
+  // Same as process_multi, assuming the caller already holds ScopedNoDenormals (e.g. Processor or SequentialEngine).
+  // Avoids redundant MXCSR/FPCR reads across 2x/4x oversampling phases and sequential stages.
+  virtual void process_multi_inner(const float* const* in, float* const* out, int n)
+  {
+    process_multi(in, out, n);
+  }
+
   virtual int prewarm_samples() const = 0;
 };
 } // namespace namturbo

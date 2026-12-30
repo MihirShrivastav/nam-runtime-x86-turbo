@@ -386,6 +386,13 @@ public:
     if (n < 1 || n > M_)
       throw std::invalid_argument("A2Avx2::process: n outside 1..max_block (was reset() called?)");
     ScopedNoDenormals no_denormals;
+    process_multi_inner(in, out, n);
+  }
+
+  void process_multi_inner(const float* const* in, float* const* out, int n) override
+  {
+    if (n < 1 || n > M_)
+      throw std::invalid_argument("A2Avx2::process: n outside 1..max_block (was reset() called?)");
     NAMTURBO_PROF(kProfTotal);
 #ifdef NAMTURBO_PROFILE
     ++g_prof[kProfBlocks];

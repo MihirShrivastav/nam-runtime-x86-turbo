@@ -29,7 +29,7 @@ constexpr double kPi = 3.14159265358979323846;
 // Computes out[0..n) = (accumulate ? out[i] : 0) + bias + sum_{k=0}^{L-1} h_rev[k] * x_base[i + k]
 // (optionally adding tail[0..n) when tail != nullptr).
 // Keeps up to 32 outputs (4 x __m256) in registers across all taps: zero horizontal sums, 4x weight reuse.
-NAMTURBO_FORCEINLINE void fir_direct_avx2(const float* NAMTURBO_RESTRICT h_rev, int head_len,
+NAMTURBO_FORCEINLINE NAMTURBO_NO_SCHED1 void fir_direct_avx2(const float* NAMTURBO_RESTRICT h_rev, int head_len,
                                           const float* NAMTURBO_RESTRICT x_base, float* NAMTURBO_RESTRICT out,
                                           int n, float bias, const float* NAMTURBO_RESTRICT tail, bool accumulate) noexcept
 {
@@ -215,7 +215,7 @@ NAMTURBO_FORCEINLINE void fir_direct_avx2(const float* NAMTURBO_RESTRICT h_rev, 
 }
 
 // Fused 1->2 stereo broadcast-tap Direct FIR: loads each x vector ONCE for both L and R outputs.
-NAMTURBO_FORCEINLINE void fir_direct_1to2_avx2(const float* NAMTURBO_RESTRICT h0, const float* NAMTURBO_RESTRICT h1,
+NAMTURBO_FORCEINLINE NAMTURBO_NO_SCHED1 void fir_direct_1to2_avx2(const float* NAMTURBO_RESTRICT h0, const float* NAMTURBO_RESTRICT h1,
                                                int head_len, const float* NAMTURBO_RESTRICT x_base,
                                                float* NAMTURBO_RESTRICT out0, float* NAMTURBO_RESTRICT out1,
                                                int n, float bias0, float bias1,
@@ -1440,6 +1440,13 @@ public:
     if (!ready_ || !in || !out || n < 1 || n > max_block_)
       throw std::invalid_argument("LinearEngine: invalid process call");
     engine_util::ScopedNoDenormals no_denormals;
+    process_multi_inner(in, out, n);
+  }
+
+  NAMTURBO_NO_SCHED1 void process_multi_inner(const float* const* in, float* const* out, int n) override
+  {
+    if (!ready_ || !in || !out || n < 1 || n > max_block_)
+      throw std::invalid_argument("LinearEngine: invalid process call");
 
     const int hist_len = head_len_ - 1;
     // Copy all inputs into their hist_bufs FIRST so arbitrary in/out aliasing is 100% safe without extra scratch.
