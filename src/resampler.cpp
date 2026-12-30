@@ -126,6 +126,108 @@ inline float dot_product(const float* x, const float* c, int n)
 #endif
 }
 
+#if defined(NAMTURBO_ARCH_ARM64)
+// Register-carried 4-tap symmetric half-band FIR kernel (16 outputs in 4 NEON accumulators).
+// Computes acc[j] += sum_{k=0}^{M-1} cf[k] * (b[-(M - 1 - k) + 4*j] + b[-(M + k) + 4*j]).
+// Uses vextq_f32 to slide both forward (bp) and backward (bm) windows in registers:
+// 3 vector loads per 4 taps instead of 36 loads. The k + 5 <= M guard ensures m0 = b - M - k - 4
+// never underflows ring_.data() even when oldest == 0 and t == 0.
+NAMTURBO_FORCEINLINE void halfband_sym_fir_16_neon(const float* NAMTURBO_RESTRICT b,
+                                                   const float* NAMTURBO_RESTRICT cf,
+                                                   int M,
+                                                   float32x4_t& acc0, float32x4_t& acc1,
+                                                   float32x4_t& acc2, float32x4_t& acc3) noexcept
+{
+  int k = 0;
+  if (M >= 5)
+  {
+    const float* NAMTURBO_RESTRICT p_base = b - (M - 1);
+    const float* NAMTURBO_RESTRICT m_base = b - M;
+    float32x4_t p0 = vld1q_f32(p_base);
+    float32x4_t p1 = vld1q_f32(p_base + 4);
+    float32x4_t p2 = vld1q_f32(p_base + 8);
+    float32x4_t p3 = vld1q_f32(p_base + 12);
+    float32x4_t m1 = vld1q_f32(m_base);
+    float32x4_t m2 = vld1q_f32(m_base + 4);
+    float32x4_t m3 = vld1q_f32(m_base + 8);
+    float32x4_t m4 = vld1q_f32(m_base + 12);
+
+    for (; k + 5 <= M; k += 4)
+    {
+      const float32x4_t p4 = vld1q_f32(p_base + k + 16);
+      const float32x4_t m0 = vld1q_f32(m_base - k - 4);
+      const float32x4_t cv = vld1q_f32(cf + k);
+
+      acc0 = vfmaq_laneq_f32(acc0, vaddq_f32(p0, m1), cv, 0);
+      acc1 = vfmaq_laneq_f32(acc1, vaddq_f32(p1, m2), cv, 0);
+      acc2 = vfmaq_laneq_f32(acc2, vaddq_f32(p2, m3), cv, 0);
+      acc3 = vfmaq_laneq_f32(acc3, vaddq_f32(p3, m4), cv, 0);
+
+      acc0 = vfmaq_laneq_f32(acc0, vaddq_f32(vextq_f32(p0, p1, 1), vextq_f32(m0, m1, 3)), cv, 1);
+      acc1 = vfmaq_laneq_f32(acc1, vaddq_f32(vextq_f32(p1, p2, 1), vextq_f32(m1, m2, 3)), cv, 1);
+      acc2 = vfmaq_laneq_f32(acc2, vaddq_f32(vextq_f32(p2, p3, 1), vextq_f32(m2, m3, 3)), cv, 1);
+      acc3 = vfmaq_laneq_f32(acc3, vaddq_f32(vextq_f32(p3, p4, 1), vextq_f32(m3, m4, 3)), cv, 1);
+
+      acc0 = vfmaq_laneq_f32(acc0, vaddq_f32(vextq_f32(p0, p1, 2), vextq_f32(m0, m1, 2)), cv, 2);
+      acc1 = vfmaq_laneq_f32(acc1, vaddq_f32(vextq_f32(p1, p2, 2), vextq_f32(m1, m2, 2)), cv, 2);
+      acc2 = vfmaq_laneq_f32(acc2, vaddq_f32(vextq_f32(p2, p3, 2), vextq_f32(m2, m3, 2)), cv, 2);
+      acc3 = vfmaq_laneq_f32(acc3, vaddq_f32(vextq_f32(p3, p4, 2), vextq_f32(m3, m4, 2)), cv, 2);
+
+      acc0 = vfmaq_laneq_f32(acc0, vaddq_f32(vextq_f32(p0, p1, 3), vextq_f32(m0, m1, 1)), cv, 3);
+      acc1 = vfmaq_laneq_f32(acc1, vaddq_f32(vextq_f32(p1, p2, 3), vextq_f32(m1, m2, 1)), cv, 3);
+      acc2 = vfmaq_laneq_f32(acc2, vaddq_f32(vextq_f32(p2, p3, 3), vextq_f32(m2, m3, 1)), cv, 3);
+      acc3 = vfmaq_laneq_f32(acc3, vaddq_f32(vextq_f32(p3, p4, 3), vextq_f32(m3, m4, 1)), cv, 3);
+
+      p0 = p1; p1 = p2; p2 = p3; p3 = p4;
+      m4 = m3; m3 = m2; m2 = m1; m1 = m0;
+    }
+  }
+  for (; k < M; ++k)
+  {
+    const float ck = cf[k];
+    const float* bp = b - (M - 1 - k);
+    const float* bm = b - (M + k);
+    acc0 = vfmaq_n_f32(acc0, vaddq_f32(vld1q_f32(bp),      vld1q_f32(bm)),      ck);
+    acc1 = vfmaq_n_f32(acc1, vaddq_f32(vld1q_f32(bp + 4),  vld1q_f32(bm + 4)),  ck);
+    acc2 = vfmaq_n_f32(acc2, vaddq_f32(vld1q_f32(bp + 8),  vld1q_f32(bm + 8)),  ck);
+    acc3 = vfmaq_n_f32(acc3, vaddq_f32(vld1q_f32(bp + 12), vld1q_f32(bm + 12)), ck);
+  }
+}
+
+NAMTURBO_FORCEINLINE float32x4_t halfband_sym_fir_4_neon(const float* NAMTURBO_RESTRICT b,
+                                                         const float* NAMTURBO_RESTRICT cf,
+                                                         int M,
+                                                         float32x4_t acc) noexcept
+{
+  int k = 0;
+  if (M >= 5)
+  {
+    const float* NAMTURBO_RESTRICT p_base = b - (M - 1);
+    const float* NAMTURBO_RESTRICT m_base = b - M;
+    float32x4_t p0 = vld1q_f32(p_base);
+    float32x4_t m1 = vld1q_f32(m_base);
+    for (; k + 5 <= M; k += 4)
+    {
+      const float32x4_t p1 = vld1q_f32(p_base + k + 4);
+      const float32x4_t m0 = vld1q_f32(m_base - k - 4);
+      const float32x4_t cv = vld1q_f32(cf + k);
+      acc = vfmaq_laneq_f32(acc, vaddq_f32(p0, m1), cv, 0);
+      acc = vfmaq_laneq_f32(acc, vaddq_f32(vextq_f32(p0, p1, 1), vextq_f32(m0, m1, 3)), cv, 1);
+      acc = vfmaq_laneq_f32(acc, vaddq_f32(vextq_f32(p0, p1, 2), vextq_f32(m0, m1, 2)), cv, 2);
+      acc = vfmaq_laneq_f32(acc, vaddq_f32(vextq_f32(p0, p1, 3), vextq_f32(m0, m1, 1)), cv, 3);
+      p0 = p1;
+      m1 = m0;
+    }
+  }
+  for (; k < M; ++k)
+  {
+    const float32x4_t sum = vaddq_f32(vld1q_f32(b - (M - 1 - k)), vld1q_f32(b - (M + k)));
+    acc = vfmaq_n_f32(acc, sum, cf[k]);
+  }
+  return acc;
+}
+#endif
+
 struct Preset
 {
   double attenuation_db;
@@ -310,17 +412,7 @@ void HalfBandUp2x::process_split_piece(const float* in, int n, float* even_out, 
   {
     float32x4_t acc0 = vdupq_n_f32(0.0f);
     float32x4_t acc1 = acc0, acc2 = acc0, acc3 = acc0;
-    const float* NAMTURBO_RESTRICT b = base + t;
-    for (int k = 0; k < M_; ++k)
-    {
-      const float ck = c2[k];
-      const float* bp = b - (M_ - 1 - k);
-      const float* bm = b - (M_ + k);
-      acc0 = vfmaq_n_f32(acc0, vaddq_f32(vld1q_f32(bp),      vld1q_f32(bm)),      ck);
-      acc1 = vfmaq_n_f32(acc1, vaddq_f32(vld1q_f32(bp + 4),  vld1q_f32(bm + 4)),  ck);
-      acc2 = vfmaq_n_f32(acc2, vaddq_f32(vld1q_f32(bp + 8),  vld1q_f32(bm + 8)),  ck);
-      acc3 = vfmaq_n_f32(acc3, vaddq_f32(vld1q_f32(bp + 12), vld1q_f32(bm + 12)), ck);
-    }
+    halfband_sym_fir_16_neon(base + t, c2, M_, acc0, acc1, acc2, acc3);
     vst1q_f32(even_out + t,      acc0);
     vst1q_f32(even_out + t + 4,  acc1);
     vst1q_f32(even_out + t + 8,  acc2);
@@ -328,13 +420,7 @@ void HalfBandUp2x::process_split_piece(const float* in, int n, float* even_out, 
   }
   for (; t + 4 <= n; t += 4)
   {
-    float32x4_t acc = vdupq_n_f32(0.0f);
-    const float* b = base + t;
-    for (int k = 0; k < M_; ++k)
-    {
-      const float32x4_t sum = vaddq_f32(vld1q_f32(b - (M_ - 1 - k)), vld1q_f32(b - (M_ + k)));
-      acc = vfmaq_n_f32(acc, sum, c2[k]);
-    }
+    const float32x4_t acc = halfband_sym_fir_4_neon(base + t, c2, M_, vdupq_n_f32(0.0f));
     vst1q_f32(even_out + t, acc);
   }
   for (; t < n; ++t)
@@ -450,16 +536,7 @@ void HalfBandUp2x::process_interleaved_piece(const float* in, int n, float* out2
     float32x4_t ev0 = vdupq_n_f32(0.0f);
     float32x4_t ev1 = ev0, ev2 = ev0, ev3 = ev0;
     const float* NAMTURBO_RESTRICT b = base + t;
-    for (int k = 0; k < M_; ++k)
-    {
-      const float ck = c2[k];
-      const float* bp = b - (M_ - 1 - k);
-      const float* bm = b - (M_ + k);
-      ev0 = vfmaq_n_f32(ev0, vaddq_f32(vld1q_f32(bp),      vld1q_f32(bm)),      ck);
-      ev1 = vfmaq_n_f32(ev1, vaddq_f32(vld1q_f32(bp + 4),  vld1q_f32(bm + 4)),  ck);
-      ev2 = vfmaq_n_f32(ev2, vaddq_f32(vld1q_f32(bp + 8),  vld1q_f32(bm + 8)),  ck);
-      ev3 = vfmaq_n_f32(ev3, vaddq_f32(vld1q_f32(bp + 12), vld1q_f32(bm + 12)), ck);
-    }
+    halfband_sym_fir_16_neon(b, c2, M_, ev0, ev1, ev2, ev3);
     const float* od_ptr = b - (M_ - 1);
     auto store_interleaved = [&](float32x4_t ev, int off)
     {
@@ -475,13 +552,8 @@ void HalfBandUp2x::process_interleaved_piece(const float* in, int n, float* out2
   }
   for (; t + 4 <= n; t += 4)
   {
-    float32x4_t ev = vdupq_n_f32(0.0f);
     const float* b = base + t;
-    for (int k = 0; k < M_; ++k)
-    {
-      const float32x4_t sum = vaddq_f32(vld1q_f32(b - (M_ - 1 - k)), vld1q_f32(b - (M_ + k)));
-      ev = vfmaq_n_f32(ev, sum, c2[k]);
-    }
+    const float32x4_t ev = halfband_sym_fir_4_neon(b, c2, M_, vdupq_n_f32(0.0f));
     float32x4x2_t pair;
     pair.val[0] = ev;
     pair.val[1] = vld1q_f32(b - (M_ - 1));
@@ -634,17 +706,7 @@ void HalfBandDown2x::process_split_piece(const float* even_in, const float* odd_
     float32x4_t acc1 = vmulq_f32(half, vld1q_f32(base1 + t + 4));
     float32x4_t acc2 = vmulq_f32(half, vld1q_f32(base1 + t + 8));
     float32x4_t acc3 = vmulq_f32(half, vld1q_f32(base1 + t + 12));
-    const float* NAMTURBO_RESTRICT b0 = base0 + t;
-    for (int k = 0; k < M_; ++k)
-    {
-      const float ck = cf[k];
-      const float* bp = b0 - (M_ - 1 - k);
-      const float* bm = b0 - (M_ + k);
-      acc0 = vfmaq_n_f32(acc0, vaddq_f32(vld1q_f32(bp),      vld1q_f32(bm)),      ck);
-      acc1 = vfmaq_n_f32(acc1, vaddq_f32(vld1q_f32(bp + 4),  vld1q_f32(bm + 4)),  ck);
-      acc2 = vfmaq_n_f32(acc2, vaddq_f32(vld1q_f32(bp + 8),  vld1q_f32(bm + 8)),  ck);
-      acc3 = vfmaq_n_f32(acc3, vaddq_f32(vld1q_f32(bp + 12), vld1q_f32(bm + 12)), ck);
-    }
+    halfband_sym_fir_16_neon(base0 + t, cf, M_, acc0, acc1, acc2, acc3);
     vst1q_f32(out + t,      acc0);
     vst1q_f32(out + t + 4,  acc1);
     vst1q_f32(out + t + 8,  acc2);
@@ -652,13 +714,7 @@ void HalfBandDown2x::process_split_piece(const float* even_in, const float* odd_
   }
   for (; t + 4 <= n; t += 4)
   {
-    float32x4_t acc = vmulq_f32(half, vld1q_f32(base1 + t));
-    const float* b0 = base0 + t;
-    for (int k = 0; k < M_; ++k)
-    {
-      const float32x4_t sum = vaddq_f32(vld1q_f32(b0 - (M_ - 1 - k)), vld1q_f32(b0 - (M_ + k)));
-      acc = vfmaq_n_f32(acc, sum, cf[k]);
-    }
+    const float32x4_t acc = halfband_sym_fir_4_neon(base0 + t, cf, M_, vmulq_f32(half, vld1q_f32(base1 + t)));
     vst1q_f32(out + t, acc);
   }
   for (; t < n; ++t)
@@ -701,7 +757,36 @@ int HalfBandDown2x::process_interleaved(const float* in2x, int n_in, float* out)
     const float* src = in2x + done;
     int n0 = 0, n1 = 0;
     int ph = phase_;
-    for (int i = 0; i < chunk; ++i)
+    int i = 0;
+#if defined(NAMTURBO_ARCH_ARM64)
+    {
+      float* NAMTURBO_RESTRICT d0 = tmp_p0_.data();
+      float* NAMTURBO_RESTRICT d1 = tmp_p1_.data();
+      if (ph == 0)
+      {
+        for (; i + 8 <= chunk; i += 8)
+        {
+          const float32x4x2_t v = vld2q_f32(src + i);
+          vst1q_f32(d0 + n0, v.val[0]);
+          vst1q_f32(d1 + n1, v.val[1]);
+          n0 += 4;
+          n1 += 4;
+        }
+      }
+      else
+      {
+        for (; i + 8 <= chunk; i += 8)
+        {
+          const float32x4x2_t v = vld2q_f32(src + i);
+          vst1q_f32(d1 + n1, v.val[0]);
+          vst1q_f32(d0 + n0, v.val[1]);
+          n0 += 4;
+          n1 += 4;
+        }
+      }
+    }
+#endif
+    for (; i < chunk; ++i)
     {
       if (ph == 0)
         tmp_p0_[static_cast<std::size_t>(n0++)] = src[i];
@@ -789,17 +874,7 @@ int HalfBandDown2x::process_interleaved(const float* in2x, int n_in, float* out)
         float32x4_t acc1 = vmulq_f32(half, vld1q_f32(base1 + t + 4));
         float32x4_t acc2 = vmulq_f32(half, vld1q_f32(base1 + t + 8));
         float32x4_t acc3 = vmulq_f32(half, vld1q_f32(base1 + t + 12));
-        const float* NAMTURBO_RESTRICT b0 = base0 + t;
-        for (int k = 0; k < M_; ++k)
-        {
-          const float ck = cf[k];
-          const float* bp = b0 - (M_ - 1 - k);
-          const float* bm = b0 - (M_ + k);
-          acc0 = vfmaq_n_f32(acc0, vaddq_f32(vld1q_f32(bp),      vld1q_f32(bm)),      ck);
-          acc1 = vfmaq_n_f32(acc1, vaddq_f32(vld1q_f32(bp + 4),  vld1q_f32(bm + 4)),  ck);
-          acc2 = vfmaq_n_f32(acc2, vaddq_f32(vld1q_f32(bp + 8),  vld1q_f32(bm + 8)),  ck);
-          acc3 = vfmaq_n_f32(acc3, vaddq_f32(vld1q_f32(bp + 12), vld1q_f32(bm + 12)), ck);
-        }
+        halfband_sym_fir_16_neon(base0 + t, cf, M_, acc0, acc1, acc2, acc3);
         vst1q_f32(dst + t,      acc0);
         vst1q_f32(dst + t + 4,  acc1);
         vst1q_f32(dst + t + 8,  acc2);
@@ -807,13 +882,7 @@ int HalfBandDown2x::process_interleaved(const float* in2x, int n_in, float* out)
       }
       for (; t + 4 <= n0; t += 4)
       {
-        float32x4_t acc = vmulq_f32(half, vld1q_f32(base1 + t));
-        const float* b0 = base0 + t;
-        for (int k = 0; k < M_; ++k)
-        {
-          const float32x4_t sum = vaddq_f32(vld1q_f32(b0 - (M_ - 1 - k)), vld1q_f32(b0 - (M_ + k)));
-          acc = vfmaq_n_f32(acc, sum, cf[k]);
-        }
+        const float32x4_t acc = halfband_sym_fir_4_neon(base0 + t, cf, M_, vmulq_f32(half, vld1q_f32(base1 + t)));
         vst1q_f32(dst + t, acc);
       }
       for (; t < n0; ++t)
@@ -935,36 +1004,108 @@ int PolyphaseStage::process_piece(const float* in, int n, float* out)
       _mm256_storeu_ps(out + 2 * i + 8, _mm256_permute2f128_ps(lo, hi, 0x31));
     }
 #elif defined(NAMTURBO_ARCH_ARM64)
-    for (; i + 8 <= n; i += 8)
+    // Register-carried 4-tap sliding window (taps_per_phase_ is always a multiple of 8).
+    for (; i + 16 <= n; i += 16)
     {
-      float32x4_t p0_0 = vdupq_n_f32(0.0f), p0_1 = p0_0;
-      float32x4_t p1_0 = p0_0, p1_1 = p0_0;
+      float32x4_t p0_0 = vdupq_n_f32(0.0f), p0_1 = p0_0, p0_2 = p0_0, p0_3 = p0_0;
+      float32x4_t p1_0 = p0_0, p1_1 = p0_0, p1_2 = p0_0, p1_3 = p0_0;
       const float* NAMTURBO_RESTRICT xi = x_base + i;
-      for (int k = 0; k < taps_per_phase_; ++k)
+      float32x4_t x0 = vld1q_f32(xi);
+      float32x4_t x1 = vld1q_f32(xi + 4);
+      float32x4_t x2 = vld1q_f32(xi + 8);
+      float32x4_t x3 = vld1q_f32(xi + 12);
+      for (int k = 0; k < taps_per_phase_; k += 4)
       {
-        const float32x4_t x0 = vld1q_f32(xi + k);
-        const float32x4_t x1 = vld1q_f32(xi + k + 4);
-        const float w0 = c0[k], w1 = c1[k];
-        p0_0 = vfmaq_n_f32(p0_0, x0, w0);
-        p0_1 = vfmaq_n_f32(p0_1, x1, w0);
-        p1_0 = vfmaq_n_f32(p1_0, x0, w1);
-        p1_1 = vfmaq_n_f32(p1_1, x1, w1);
+        const float32x4_t x4 = vld1q_f32(xi + k + 16);
+        const float32x4_t w0v = vld1q_f32(c0 + k);
+        const float32x4_t w1v = vld1q_f32(c1 + k);
+
+        p0_0 = vfmaq_laneq_f32(p0_0, x0, w0v, 0);
+        p0_1 = vfmaq_laneq_f32(p0_1, x1, w0v, 0);
+        p0_2 = vfmaq_laneq_f32(p0_2, x2, w0v, 0);
+        p0_3 = vfmaq_laneq_f32(p0_3, x3, w0v, 0);
+        p1_0 = vfmaq_laneq_f32(p1_0, x0, w1v, 0);
+        p1_1 = vfmaq_laneq_f32(p1_1, x1, w1v, 0);
+        p1_2 = vfmaq_laneq_f32(p1_2, x2, w1v, 0);
+        p1_3 = vfmaq_laneq_f32(p1_3, x3, w1v, 0);
+
+        {
+          const float32x4_t s0 = vextq_f32(x0, x1, 1);
+          const float32x4_t s1 = vextq_f32(x1, x2, 1);
+          const float32x4_t s2 = vextq_f32(x2, x3, 1);
+          const float32x4_t s3 = vextq_f32(x3, x4, 1);
+          p0_0 = vfmaq_laneq_f32(p0_0, s0, w0v, 1);
+          p0_1 = vfmaq_laneq_f32(p0_1, s1, w0v, 1);
+          p0_2 = vfmaq_laneq_f32(p0_2, s2, w0v, 1);
+          p0_3 = vfmaq_laneq_f32(p0_3, s3, w0v, 1);
+          p1_0 = vfmaq_laneq_f32(p1_0, s0, w1v, 1);
+          p1_1 = vfmaq_laneq_f32(p1_1, s1, w1v, 1);
+          p1_2 = vfmaq_laneq_f32(p1_2, s2, w1v, 1);
+          p1_3 = vfmaq_laneq_f32(p1_3, s3, w1v, 1);
+        }
+        {
+          const float32x4_t s0 = vextq_f32(x0, x1, 2);
+          const float32x4_t s1 = vextq_f32(x1, x2, 2);
+          const float32x4_t s2 = vextq_f32(x2, x3, 2);
+          const float32x4_t s3 = vextq_f32(x3, x4, 2);
+          p0_0 = vfmaq_laneq_f32(p0_0, s0, w0v, 2);
+          p0_1 = vfmaq_laneq_f32(p0_1, s1, w0v, 2);
+          p0_2 = vfmaq_laneq_f32(p0_2, s2, w0v, 2);
+          p0_3 = vfmaq_laneq_f32(p0_3, s3, w0v, 2);
+          p1_0 = vfmaq_laneq_f32(p1_0, s0, w1v, 2);
+          p1_1 = vfmaq_laneq_f32(p1_1, s1, w1v, 2);
+          p1_2 = vfmaq_laneq_f32(p1_2, s2, w1v, 2);
+          p1_3 = vfmaq_laneq_f32(p1_3, s3, w1v, 2);
+        }
+        {
+          const float32x4_t s0 = vextq_f32(x0, x1, 3);
+          const float32x4_t s1 = vextq_f32(x1, x2, 3);
+          const float32x4_t s2 = vextq_f32(x2, x3, 3);
+          const float32x4_t s3 = vextq_f32(x3, x4, 3);
+          p0_0 = vfmaq_laneq_f32(p0_0, s0, w0v, 3);
+          p0_1 = vfmaq_laneq_f32(p0_1, s1, w0v, 3);
+          p0_2 = vfmaq_laneq_f32(p0_2, s2, w0v, 3);
+          p0_3 = vfmaq_laneq_f32(p0_3, s3, w0v, 3);
+          p1_0 = vfmaq_laneq_f32(p1_0, s0, w1v, 3);
+          p1_1 = vfmaq_laneq_f32(p1_1, s1, w1v, 3);
+          p1_2 = vfmaq_laneq_f32(p1_2, s2, w1v, 3);
+          p1_3 = vfmaq_laneq_f32(p1_3, s3, w1v, 3);
+        }
+
+        x0 = x1; x1 = x2; x2 = x3; x3 = x4;
       }
-      float32x4x2_t pair0, pair1;
+      float32x4x2_t pair0, pair1, pair2, pair3;
       pair0.val[0] = p0_0; pair0.val[1] = p1_0;
       pair1.val[0] = p0_1; pair1.val[1] = p1_1;
-      vst2q_f32(out + 2 * i,     pair0);
-      vst2q_f32(out + 2 * i + 8, pair1);
+      pair2.val[0] = p0_2; pair2.val[1] = p1_2;
+      pair3.val[0] = p0_3; pair3.val[1] = p1_3;
+      vst2q_f32(out + 2 * i,      pair0);
+      vst2q_f32(out + 2 * i + 8,  pair1);
+      vst2q_f32(out + 2 * i + 16, pair2);
+      vst2q_f32(out + 2 * i + 24, pair3);
     }
     for (; i + 4 <= n; i += 4)
     {
       float32x4_t p0 = vdupq_n_f32(0.0f), p1 = p0;
       const float* NAMTURBO_RESTRICT xi = x_base + i;
-      for (int k = 0; k < taps_per_phase_; ++k)
+      float32x4_t x0 = vld1q_f32(xi);
+      for (int k = 0; k < taps_per_phase_; k += 4)
       {
-        const float32x4_t x0 = vld1q_f32(xi + k);
-        p0 = vfmaq_n_f32(p0, x0, c0[k]);
-        p1 = vfmaq_n_f32(p1, x0, c1[k]);
+        const float32x4_t x1 = vld1q_f32(xi + k + 4);
+        const float32x4_t w0v = vld1q_f32(c0 + k);
+        const float32x4_t w1v = vld1q_f32(c1 + k);
+        p0 = vfmaq_laneq_f32(p0, x0, w0v, 0);
+        p1 = vfmaq_laneq_f32(p1, x0, w1v, 0);
+        const float32x4_t s1 = vextq_f32(x0, x1, 1);
+        p0 = vfmaq_laneq_f32(p0, s1, w0v, 1);
+        p1 = vfmaq_laneq_f32(p1, s1, w1v, 1);
+        const float32x4_t s2 = vextq_f32(x0, x1, 2);
+        p0 = vfmaq_laneq_f32(p0, s2, w0v, 2);
+        p1 = vfmaq_laneq_f32(p1, s2, w1v, 2);
+        const float32x4_t s3 = vextq_f32(x0, x1, 3);
+        p0 = vfmaq_laneq_f32(p0, s3, w0v, 3);
+        p1 = vfmaq_laneq_f32(p1, s3, w1v, 3);
+        x0 = x1;
       }
       float32x4x2_t pair;
       pair.val[0] = p0; pair.val[1] = p1;
@@ -1043,34 +1184,72 @@ int PolyphaseStage::process_piece(const float* in, int n, float* out)
       _mm256_storeu_ps(out + m, a0);
     }
 #elif defined(NAMTURBO_ARCH_ARM64)
-    for (; m + 8 <= num_out; m += 8)
+    // Register-carried 8-tap sliding window (taps_per_phase_ is always a multiple of 8):
+    // 1 vld2q_f32 for data + 1 vld2q_f32 for coefficients per 8 taps across 16 outputs.
+    for (; m + 16 <= num_out; m += 16)
     {
-      float32x4_t a0 = vdupq_n_f32(0.0f), a1 = a0;
+      float32x4_t a0 = vdupq_n_f32(0.0f), a1 = a0, a2 = a0, a3 = a0;
       const float* NAMTURBO_RESTRICT xm = x_base + 2 * m;
-      for (int k = 0; k < taps_per_phase_; k += 2)
+      const float32x4x2_t init0 = vld2q_f32(xm);
+      const float32x4x2_t init1 = vld2q_f32(xm + 8);
+      const float32x4x2_t init2 = vld2q_f32(xm + 16);
+      const float32x4x2_t init3 = vld2q_f32(xm + 24);
+      float32x4_t e0 = init0.val[0], o0 = init0.val[1];
+      float32x4_t e1 = init1.val[0], o1 = init1.val[1];
+      float32x4_t e2 = init2.val[0], o2 = init2.val[1];
+      float32x4_t e3 = init3.val[0], o3 = init3.val[1];
+      for (int k = 0; k < taps_per_phase_; k += 8)
       {
-        const float ce = coefficients[k];
-        const float co = coefficients[k + 1];
-        const float* xk = xm + k;
-        const float32x4x2_t p0 = vld2q_f32(xk);
-        const float32x4x2_t p1 = vld2q_f32(xk + 8);
-        a0 = vfmaq_n_f32(a0, p0.val[0], ce);
-        a0 = vfmaq_n_f32(a0, p0.val[1], co);
-        a1 = vfmaq_n_f32(a1, p1.val[0], ce);
-        a1 = vfmaq_n_f32(a1, p1.val[1], co);
+        const float32x4x2_t next = vld2q_f32(xm + k + 32);
+        const float32x4_t e4 = next.val[0], o4 = next.val[1];
+        const float32x4x2_t cv = vld2q_f32(coefficients + k);
+        const float32x4_t ce = cv.val[0], co = cv.val[1];
+
+        a0 = vfmaq_laneq_f32(a0, e0, ce, 0); a0 = vfmaq_laneq_f32(a0, o0, co, 0);
+        a1 = vfmaq_laneq_f32(a1, e1, ce, 0); a1 = vfmaq_laneq_f32(a1, o1, co, 0);
+        a2 = vfmaq_laneq_f32(a2, e2, ce, 0); a2 = vfmaq_laneq_f32(a2, o2, co, 0);
+        a3 = vfmaq_laneq_f32(a3, e3, ce, 0); a3 = vfmaq_laneq_f32(a3, o3, co, 0);
+
+        a0 = vfmaq_laneq_f32(a0, vextq_f32(e0, e1, 1), ce, 1); a0 = vfmaq_laneq_f32(a0, vextq_f32(o0, o1, 1), co, 1);
+        a1 = vfmaq_laneq_f32(a1, vextq_f32(e1, e2, 1), ce, 1); a1 = vfmaq_laneq_f32(a1, vextq_f32(o1, o2, 1), co, 1);
+        a2 = vfmaq_laneq_f32(a2, vextq_f32(e2, e3, 1), ce, 1); a2 = vfmaq_laneq_f32(a2, vextq_f32(o2, o3, 1), co, 1);
+        a3 = vfmaq_laneq_f32(a3, vextq_f32(e3, e4, 1), ce, 1); a3 = vfmaq_laneq_f32(a3, vextq_f32(o3, o4, 1), co, 1);
+
+        a0 = vfmaq_laneq_f32(a0, vextq_f32(e0, e1, 2), ce, 2); a0 = vfmaq_laneq_f32(a0, vextq_f32(o0, o1, 2), co, 2);
+        a1 = vfmaq_laneq_f32(a1, vextq_f32(e1, e2, 2), ce, 2); a1 = vfmaq_laneq_f32(a1, vextq_f32(o1, o2, 2), co, 2);
+        a2 = vfmaq_laneq_f32(a2, vextq_f32(e2, e3, 2), ce, 2); a2 = vfmaq_laneq_f32(a2, vextq_f32(o2, o3, 2), co, 2);
+        a3 = vfmaq_laneq_f32(a3, vextq_f32(e3, e4, 2), ce, 2); a3 = vfmaq_laneq_f32(a3, vextq_f32(o3, o4, 2), co, 2);
+
+        a0 = vfmaq_laneq_f32(a0, vextq_f32(e0, e1, 3), ce, 3); a0 = vfmaq_laneq_f32(a0, vextq_f32(o0, o1, 3), co, 3);
+        a1 = vfmaq_laneq_f32(a1, vextq_f32(e1, e2, 3), ce, 3); a1 = vfmaq_laneq_f32(a1, vextq_f32(o1, o2, 3), co, 3);
+        a2 = vfmaq_laneq_f32(a2, vextq_f32(e2, e3, 3), ce, 3); a2 = vfmaq_laneq_f32(a2, vextq_f32(o2, o3, 3), co, 3);
+        a3 = vfmaq_laneq_f32(a3, vextq_f32(e3, e4, 3), ce, 3); a3 = vfmaq_laneq_f32(a3, vextq_f32(o3, o4, 3), co, 3);
+
+        e0 = e1; e1 = e2; e2 = e3; e3 = e4;
+        o0 = o1; o1 = o2; o2 = o3; o3 = o4;
       }
-      vst1q_f32(out + m,     a0);
-      vst1q_f32(out + m + 4, a1);
+      vst1q_f32(out + m,      a0);
+      vst1q_f32(out + m + 4,  a1);
+      vst1q_f32(out + m + 8,  a2);
+      vst1q_f32(out + m + 12, a3);
     }
     for (; m + 4 <= num_out; m += 4)
     {
       float32x4_t a0 = vdupq_n_f32(0.0f);
       const float* NAMTURBO_RESTRICT xm = x_base + 2 * m;
-      for (int k = 0; k < taps_per_phase_; k += 2)
+      const float32x4x2_t init0 = vld2q_f32(xm);
+      float32x4_t e0 = init0.val[0], o0 = init0.val[1];
+      for (int k = 0; k < taps_per_phase_; k += 8)
       {
-        const float32x4x2_t p0 = vld2q_f32(xm + k);
-        a0 = vfmaq_n_f32(a0, p0.val[0], coefficients[k]);
-        a0 = vfmaq_n_f32(a0, p0.val[1], coefficients[k + 1]);
+        const float32x4x2_t next = vld2q_f32(xm + k + 8);
+        const float32x4_t e1 = next.val[0], o1 = next.val[1];
+        const float32x4x2_t cv = vld2q_f32(coefficients + k);
+        const float32x4_t ce = cv.val[0], co = cv.val[1];
+        a0 = vfmaq_laneq_f32(a0, e0, ce, 0);                   a0 = vfmaq_laneq_f32(a0, o0, co, 0);
+        a0 = vfmaq_laneq_f32(a0, vextq_f32(e0, e1, 1), ce, 1); a0 = vfmaq_laneq_f32(a0, vextq_f32(o0, o1, 1), co, 1);
+        a0 = vfmaq_laneq_f32(a0, vextq_f32(e0, e1, 2), ce, 2); a0 = vfmaq_laneq_f32(a0, vextq_f32(o0, o1, 2), co, 2);
+        a0 = vfmaq_laneq_f32(a0, vextq_f32(e0, e1, 3), ce, 3); a0 = vfmaq_laneq_f32(a0, vextq_f32(o0, o1, 3), co, 3);
+        e0 = e1; o0 = o1;
       }
       vst1q_f32(out + m, a0);
     }
