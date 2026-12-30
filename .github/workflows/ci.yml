@@ -202,7 +202,7 @@ jobs:
         shell: pwsh
         run: Compress-Archive -Path "package/namturbo-${{ github.ref_name }}-windows-x64-msvc" -DestinationPath "namturbo-${{ github.ref_name }}-windows-x64-msvc.zip"
       - name: Release notes
-        run: python tools/release_info.py notes "${{ github.ref_name }}" > notes.md
+        run: python tools/release_info.py notes "${{ github.ref_name }}" --out notes.md
       - name: Publish
         shell: bash
         env:
