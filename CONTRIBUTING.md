@@ -4,7 +4,7 @@ Build and test instructions, code layout, and the requirements for changes.
 
 ## Build and test
 
-Required: CMake 3.16 or newer, a C++20 compiler (MSVC from Visual Studio 2022, or clang-cl) and a processor with AVX2 and FMA.
+Required: CMake 3.16 or newer, a C++20 compiler (MSVC 2022, clang-cl, AppleClang, GCC 13+, or Clang 18+), and an x86-64 CPU with AVX2 + FMA or an ARM64 / AArch64 CPU with NEON + FMA.
 
     cmake -S . -B build
     cmake --build build --config Release
@@ -40,7 +40,7 @@ with a baseline column. The pinned NAM Core commit is the one that the submodule
 | Folder | Contents |
 |---|---|
 | `include/namturbo/` | The public headers. This is the interface of the library. |
-| `src/` | The implementation. `a2_avx2.cpp` and `a2_lite_avx2.cpp` are the engines, `resampler.cpp` the sample-rate conversion, `processor.cpp` the processor with swapping and the adaptive mode, `a2_weights.cpp` the model loader. |
+| `src/` | The implementation. `a2_avx2.cpp` / `a2_lite_avx2.cpp` (x86-64) and `a2_neon.cpp` / `a2_lite_neon.cpp` (ARM64) are the A2 engines, `linear_engine.cpp` and `sequential_engine.cpp` handle `Linear` and `Sequential` models, `resampler.cpp` implements sample-rate conversion and 2x/4x oversampling, `processor.cpp` implements `Processor` (swapping, adaptive mode, monitoring), and `a2_weights.cpp` is the model loader. |
 | `tests/` | The tests. `tests/data/` has the models, the input signals and the reference outputs; its README explains how they were made. |
 | `tools/`, `benchmarks/` | Small programs: parity checks, `process_file` (run a recording through a processor), `nam_bench` (the benchmark), `accuracy` and `variant_compare` (error measurements), `two_instance` (two processors at once, in real time), and report scripts (`make_report.py`, `run_report.py`, `rate_check.py`). |
 | `examples/` | `consumer` (the smallest program) and `realtime_host` (which thread does what). |
@@ -60,13 +60,11 @@ with a baseline column. The pinned NAM Core commit is the one that the submodule
 4. **Accuracy.** An engine change must keep the output close to the NAM Core fast path (the parity tests) and must not make it less precise
    against the float64 reference (`precision_vs_nam_*`). Judge precision on real, high-gain material as well as on the test signals: a
    high-gain model amplifies rounding differences, and the generated test signals did not show a loss of 7 dB that real material showed.
-5. **Speed.** A change in `src/a2_avx2.cpp`, `src/a2_lite_avx2.cpp` or `src/resampler.cpp` needs before and after timings (`nam_bench`), on a quiet
-   machine with the thread pinned. State the processor and the compiler.
-6. **Warnings.** The project builds without warnings with `NAMTURBO_WERROR=ON` on MSVC and clang-cl.
+5. **Speed.** A change in the SIMD engines (`a2_avx2.cpp`, `a2_lite_avx2.cpp`, `a2_neon.cpp`, `a2_lite_neon.cpp`, `linear_engine.cpp`, `resampler.cpp`) needs before-and-after timings (`nam_bench` or `benchmarks/ab_compare.py`). State the processor and the compiler.
+6. **Warnings.** The project must build cleanly with `NAMTURBO_WERROR=ON` across MSVC, clang-cl, AppleClang, GCC, and Clang (including ARM64).
 7. **Tests.** A new behaviour has a test. A fixed defect has a test that fails without the fix. Tests must not depend on timing in a way
    that fails on a busy machine; the tests that run threads or deadlines run serially (`RUN_SERIAL`).
-8. **Platform.** CI builds and tests on Windows (MSVC, clang-cl) and Ubuntu 24.04 (GCC, Clang, and sanitizer builds with AddressSanitizer,
-   UndefinedBehaviorSanitizer and ThreadSanitizer); benchmarks have been run on Windows. macOS has not been tested. A change that adds support for another platform needs the test results of that platform.
+8. **Platform.** CI builds and tests on Windows x64 (MSVC, clang-cl), Windows ARM64 (MSVC), macOS ARM64 (Apple Silicon / AppleClang), Linux x64 (GCC, Clang, ASan+UBSan, TSan), and Linux ARM64 (GCC, Clang). ARM64 same-runner A/B benchmarks are available via the `ARM64 Benchmarks` workflow.
 
 ## Style
 

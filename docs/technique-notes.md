@@ -25,7 +25,7 @@ layer, and the output does not depend on how the signal is partitioned into bloc
 The cost is dominated by the convolutions: A2-Full does about 8 x 8 x 6 = 384 multiply-adds per layer and sample for most layers (and
 8 x 8 x 15 = 960 for two layers), A2-Lite about 9 x 6 = 54.
 
-## 2. A2-Full engine (`a2_avx2.cpp`)
+## 2. A2-Full engines (`a2_avx2.cpp` & `a2_neon.cpp`)
 
 **Layout.** One time frame of 8 channels is 8 floats, one 256-bit register. The state of each layer is stored as a sequence of frames.
 
@@ -58,7 +58,9 @@ accumulator, multiplies each by its weight vector lane by lane, and reduces the 
 values that depend on neighbouring frames of the tile. The output is therefore bit-identical for every partitioning of the signal into blocks.
 The tests check block sizes from 1 to 700 samples.
 
-## 3. A2-Lite engine (`a2_lite_avx2.cpp`)
+**ARM64 NEON (`a2_neon.cpp`).** On AArch64, NEON registers are 128-bit (4 floats) and the architecture provides 32 vector registers (`v0-v31`). Instead of a frame-major 8-channel split, `a2_neon.cpp` uses a **channel-major** layout (`[channel 0..7][time]`, 4 consecutive frames per NEON register) with `FV = 2` (8 frames/tile = 16 independent FMA chains in 20/32 registers, saturating both 4-pipe Apple Silicon and 2-pipe Neoverse/Cortex-A cores with zero inner-loop spills). It accumulates conv taps via `DirectZeroFirst` hardware FMA (zero-initialized accumulators, adding `conv_b + mixin * in` after the tap loop — eliminating 19,968 two-level `fadd` ops/block while beating NAM Core on 20-level DC precision), fuses a 4-channel-at-a-time `1x1` residual epilogue directly ring-to-ring (eliminating `A_`), runs a zero-reduction 32-frame vectorized head (`head_tile<8>` / stereo `head_tile_2oc<4>`, eliminating `Y_` and horizontal sums), and guards ring strides against 4 KB / 16 KB L1D set-associativity aliasing.
+
+## 3. A2-Lite engines (`a2_lite_avx2.cpp` & `a2_lite_neon.cpp`)
 
 With 3 channels, the A2-Full layout would use 3 of 8 lanes. The A2-Lite engine holds **8 consecutive frames of one channel** per register. All
 lanes are used, a weight is a broadcast scalar, and the history of 8 frames of a tap is one unaligned load from the ring of that channel. A tile of
@@ -68,6 +70,8 @@ residual state is stored between the stages.
 The last register of a block may be partly empty. Its unused lanes compute values from stale ring data that no valid lane reads (a lane reads
 only positions at or before its own); only valid values are stored. Every lane executes the same arithmetic regardless of its position, so
 the output is independent of the block size.
+
+On ARM64 (`a2_lite_neon.cpp`), each NEON register holds 4 consecutive frames of one channel and tiles up to `FV = 8` vectors (**32 frames per tile**, 24 accumulators + 2 streamed history + 1 packed 16-byte-aligned weight vector = 27/32 vector registers, zero spills) with lane-indexed `vfmaq_laneq_f32` and channel-outer epilogue streaming.
 
 ## 4. Denormals, idle silence and shared weights
 

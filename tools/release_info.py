@@ -39,6 +39,8 @@ def notes(ver: str) -> str:
 
 
 def main(argv) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     if len(argv) < 2:
         print(__doc__, file=sys.stderr)
         return 2
@@ -51,7 +53,11 @@ def main(argv) -> int:
             print(f"the tag says {tag} but version.h defines {version()}", file=sys.stderr)
             return 1
     elif cmd == "notes":
-        print(notes(tag_version(argv[2])), end="")
+        text = notes(tag_version(argv[2]))
+        if len(argv) >= 5 and argv[3] == "--out":
+            Path(argv[4]).write_text(text, encoding="utf-8", newline="\n")
+        else:
+            print(text, end="")
     elif cmd == "prerelease":
         print("true" if "-" in tag_version(argv[2]) else "false")
     else:
