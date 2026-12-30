@@ -22,8 +22,19 @@ mkdir -p bench-results
 
 if [ -n "$COMPARE_BASE" ]; then
   HEAD_SHA=$(git rev-parse HEAD)
-  git fetch origin "$COMPARE_BASE" || true
-  BASE_SHA=$(git rev-parse "origin/$COMPARE_BASE" 2>/dev/null || git rev-parse "$COMPARE_BASE" 2>/dev/null || echo "")
+  BASE_SHA=""
+  # Try fetching as a branch/tag ref first (fast path on shallow clones).
+  if git fetch --depth=1 origin "$COMPARE_BASE" 2>/dev/null; then
+    BASE_SHA=$(git rev-parse --verify "FETCH_HEAD^{commit}" 2>/dev/null || echo "")
+  fi
+  # Fall back for raw short/full commit SHAs by checking locally or deepening history.
+  if [ -z "$BASE_SHA" ]; then
+    BASE_SHA=$(git rev-parse --verify "${COMPARE_BASE}^{commit}" 2>/dev/null || echo "")
+  fi
+  if [ -z "$BASE_SHA" ]; then
+    git fetch --unshallow origin 2>/dev/null || git fetch origin --depth=200 2>/dev/null || true
+    BASE_SHA=$(git rev-parse --verify "origin/${COMPARE_BASE}^{commit}" 2>/dev/null || git rev-parse --verify "${COMPARE_BASE}^{commit}" 2>/dev/null || echo "")
+  fi
   if [ -n "$BASE_SHA" ] && [ "$BASE_SHA" != "$HEAD_SHA" ]; then
     git worktree remove --force base-src 2>/dev/null || rm -rf base-src
     git worktree add --detach base-src "$BASE_SHA"
